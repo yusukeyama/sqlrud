@@ -256,3 +256,21 @@ A `db` tag must name its column: write `db:"nickname,omitempty"`, not `db:",omit
 - `CreateOrUpdate` returns `ErrUnsupportedDialect` when the dialect is neither PostgreSQL nor MySQL.
 - MySQL requires `Limit` when `Offset` is used.
 - SQL identifiers come from struct metadata and are validated before query execution. For PostgreSQL and MySQL they are also quoted, so reserved words such as `order` work as table and column names. Quoted PostgreSQL identifiers are case-sensitive, so write table and column names exactly as the database stores them.
+
+## Development
+
+`go test ./...` runs the unit tests, which need no database.
+
+The integration tests run the public API against real MySQL and PostgreSQL servers. They live in the nested `integration` module, so the database drivers never become dependencies of sqlrud. A database is tested only when its DSN is set:
+
+```sh
+docker run -d --name sqlrud-mysql -p 3306:3306 -e MYSQL_ROOT_PASSWORD=sqlrud -e MYSQL_DATABASE=sqlrud_test mysql:8.4
+docker run -d --name sqlrud-postgres -p 5432:5432 -e POSTGRES_PASSWORD=sqlrud -e POSTGRES_DB=sqlrud_test postgres:17
+
+cd integration
+export SQLRUD_TEST_MYSQL_DSN='root:sqlrud@tcp(127.0.0.1:3306)/sqlrud_test'
+export SQLRUD_TEST_POSTGRES_DSN='postgres://postgres:sqlrud@127.0.0.1:5432/sqlrud_test?sslmode=disable'
+go test ./...
+```
+
+The tests drop and recreate tables such as `users` and `order`, so they refuse to run unless the database name contains `test`. The MySQL user must also be allowed to create the `sqlrud_test_app` database, which the schema-qualified table test uses.

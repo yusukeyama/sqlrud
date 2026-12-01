@@ -33,3 +33,67 @@ jobs:
       - run: go version
       - run: go test -race ./...
       - run: go vet ./...
+
+  # Runs the public API against real databases. The tests live in the nested integration module,
+  # so the drivers they need stay out of sqlrud's own go.mod.
+  integration:
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        go-version:
+          - "1.22.x"
+          - "1.27.x"
+
+    # Both health checks connect over TCP. While an image initializes its data directory it
+    # already answers on the Unix socket, before the server accepts connections from the job.
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: sqlrud
+          MYSQL_DATABASE: sqlrud_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping --host=127.0.0.1 --user=root --password=sqlrud"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: sqlrud
+          POSTGRES_DB: sqlrud_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready --host=127.0.0.1 --username=postgres --dbname=sqlrud_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+
+    env:
+      GOTOOLCHAIN: local
+      SQLRUD_TEST_MYSQL_DSN: "root:sqlrud@tcp(127.0.0.1:3306)/sqlrud_test"
+      SQLRUD_TEST_POSTGRES_DSN: "postgres://postgres:sqlrud@127.0.0.1:5432/sqlrud_test?sslmode=disable"
+      # Fail instead of skip when a DSN is missing, so this job cannot pass without running a query.
+      SQLRUD_TEST_REQUIRE_DSN: "1"
+
+    defaults:
+      run:
+        working-directory: integration
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go-version }}
+          cache-dependency-path: integration/go.sum
+
+      - run: go version
+      - run: go test -race -v ./...
+      - run: go vet ./...
