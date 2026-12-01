@@ -52,6 +52,12 @@ db := sqlx.MustConnect("mysql", "user:pass@tcp(localhost:3306)/app?parseTime=tru
 client := sqlrud.New(db)
 ```
 
+sqlrud picks the SQL dialect from the sqlx driver name. `postgres`, `pgx`, `pgx/v5`, `pq-timeouts`, `cloudsqlpostgres`, and `nrpostgres` use PostgreSQL syntax; `mysql` and `nrmysql` use MySQL syntax. If the driver is registered under another name, such as an instrumented or wrapped driver, set the dialect explicitly:
+
+```go
+client := sqlrud.New(db, sqlrud.WithDialect(sqlrud.Postgres))
+```
+
 Then use the client in the same way for either database:
 
 ```go
@@ -68,23 +74,49 @@ err = client.Find(
 	sqlrud.Limit(20),
 )
 
-err = client.Create(ctx, &User{Name: "Yusuke", Email: "y@example.com"})
+newUser := User{Name: "Yusuke", Email: "y@example.com"}
+err = client.Create(ctx, &newUser)
+// newUser.ID now holds the generated key.
 
 user.Name = "New Name"
-err = client.Update(ctx, &user)
+affected, err := client.Update(ctx, &user)
 
 err = client.CreateOrUpdate(ctx, &user)
 
-err = client.Delete(ctx, &user)
+affected, err = client.Delete(ctx, &user)
 ```
 
 `First` loads a record by primary key. `Find` accepts field names (`Email`) or column names (`email`) in conditions. Supported predicates are `Eq`, `NotEq`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `In`, `NotIn`, `IsNull`, and `IsNotNull`.
 
+`Create` writes the generated primary key back to the model when the model is passed as a pointer and its `auto_increment` primary key is zero. PostgreSQL uses `RETURNING`; other databases use the driver's `LastInsertId`, which fills integer keys only.
+
+`Update` and `Delete` return the number of rows affected, so `0` tells you that no row matched.
+
 Exported anonymous structs are treated as embedded model fields. Fields without a `db` tag use the snake_case field name as their column name, such as `CreatedAt` -> `created_at`.
+
+## Partial and bulk updates
+
+`Update` writes every updatable column by default. Pass `Columns` to write only some of them. The named fields are written even when they hold the zero value.
+
+```go
+user.Name = "New Name"
+affected, err := client.Update(ctx, &user, sqlrud.Columns("Name"))
+```
+
+To update every row matching a condition instead of one row by primary key, leave the primary key zero and pass `Where`. `Columns` is required in that case, so the zero values of the other fields never overwrite the matching rows.
+
+```go
+affected, err := client.Update(
+	ctx,
+	&User{Name: "Anonymous"},
+	sqlrud.Columns("Name"),
+	sqlrud.Where("Email", sqlrud.Like("%@old.example.com")),
+)
+```
 
 ## Raw queries
 
-Use `Query` for joins, aggregates, CTEs, and other reads that are not represented by the model CRUD API. The SQL is executed exactly as provided without model metadata parsing or placeholder rebinding.
+Use `Query` for joins, aggregates, CTEs, and other reads that are not represented by the model CRUD API, and `Exec` for writes. The SQL is executed exactly as provided without model metadata parsing or placeholder rebinding.
 
 ```go
 type UserPost struct {
@@ -116,7 +148,11 @@ if err := rows.Err(); err != nil {
 }
 ```
 
-The caller must close the returned rows. Use database-native placeholders, such as `$1` for PostgreSQL or `?` for MySQL. Query arguments should be passed separately rather than interpolated into SQL. `Query` also uses the active transaction when called on the client passed to `Transaction`.
+```go
+result, err := client.Exec(ctx, `UPDATE users SET login_count = login_count + 1 WHERE id = $1`, userID)
+```
+
+The caller must close the returned rows. Use database-native placeholders, such as `$1` for PostgreSQL or `?` for MySQL. Query arguments should be passed separately rather than interpolated into SQL. `Query` and `Exec` also use the active transaction when called on the client passed to `Transaction`.
 
 ## Nullable columns
 
@@ -173,15 +209,31 @@ err := client.Transaction(ctx, func(tx *sqlrud.Client) error {
 		return err
 	}
 
-	return tx.Update(ctx, &profile)
+	_, err := tx.Update(ctx, &profile)
+	return err
 })
+```
+
+If your code already manages a `*sqlx.Tx`, wrap it with `NewTx` to run sqlrud operations inside it. sqlrud never commits or rolls back a transaction it did not start.
+
+```go
+tx, err := db.BeginTxx(ctx, nil)
+if err != nil {
+	return err
+}
+defer tx.Rollback()
+
+if err := sqlrud.NewTx(tx).Create(ctx, &user); err != nil {
+	return err
+}
+return tx.Commit()
 ```
 
 ## Tags
 
 | `db` option | Meaning |
 | --- | --- |
-| `primary_key` | Primary key used by `Update`, `Delete`, and `CreateOrUpdate` |
+| `primary_key` | Primary key used by `First`, `Update`, `Delete`, and `CreateOrUpdate` |
 | `auto_increment` | Omit this field on `Create` when it has the zero value |
 | `readonly` | Never write this field on create or update |
 | `createonly` | Write this field on create, not update |
@@ -190,12 +242,17 @@ err := client.Transaction(ctx, func(tx *sqlrud.Client) error {
 
 `primary`, `pk`, and `auto` are also accepted as aliases.
 
+A `db` tag must name its column: write `db:"nickname,omitempty"`, not `db:",omitempty"`. sqlx scans rows by the name written in the tag, so a tag without one is rejected with `ErrInvalidIdentifier`.
+
 ## Notes
 
 - `Update` and `Delete` require either a non-zero primary key value or explicit `Where` conditions, not both. Passing `Where` with a non-zero primary key returns `ErrPrimaryKeyWithWhere`.
+- `Update` with `Where` requires `Columns` and returns `ErrMissingColumns` without it.
+- The row count returned by `Update` and `Delete` is the driver's `RowsAffected`. MySQL counts only the rows whose values changed unless the DSN sets `clientFoundRows=true`, so `0` can also mean the row already held those values.
 - `Transaction` called on the client passed to another `Transaction` joins the outer transaction instead of starting a new one. Its error is returned to the outer function, and the outer function decides whether to commit or roll back.
+- `Transaction` rolls back when the function returns an error, panics, or ends its goroutine with `runtime.Goexit`, as `t.FailNow` does in tests.
 - `CreateOrUpdate` uses a database-native atomic upsert for PostgreSQL and MySQL. If the primary key is zero, it performs `Create`.
 - `CreateOrUpdate` requires the database to enforce the relevant primary or unique key constraint. PostgreSQL uses the model primary key as the conflict target; MySQL may update on any primary or unique key conflict.
-- `CreateOrUpdate` returns `ErrUnsupportedDialect` for unsupported drivers.
+- `CreateOrUpdate` returns `ErrUnsupportedDialect` when the dialect is neither PostgreSQL nor MySQL.
 - MySQL requires `Limit` when `Offset` is used.
-- SQL identifiers come from struct metadata and are validated before query execution.
+- SQL identifiers come from struct metadata and are validated before query execution. For PostgreSQL and MySQL they are also quoted, so reserved words such as `order` work as table and column names. Quoted PostgreSQL identifiers are case-sensitive, so write table and column names exactly as the database stores them.

@@ -3,7 +3,7 @@ package sqlrud
 import (
 	"context"
 	"errors"
-	"regexp"
+	"runtime"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -100,12 +100,39 @@ type joinedUserPost struct {
 	PostTitle string `db:"post_title"`
 }
 
+type stringKeyUser struct {
+	ID   string `db:"id,auto_increment,primary_key"`
+	Name string `db:"name"`
+}
+
+func (stringKeyUser) TableName() string {
+	return "users"
+}
+
+type unsignedKeyUser struct {
+	ID   uint32 `db:"id,auto_increment,primary_key"`
+	Name string `db:"name"`
+}
+
+func (unsignedKeyUser) TableName() string {
+	return "users"
+}
+
+type smallKeyUser struct {
+	ID   int8   `db:"id,auto_increment,primary_key"`
+	Name string `db:"name"`
+}
+
+func (smallKeyUser) TableName() string {
+	return "users"
+}
+
 func TestFirst(t *testing.T) {
 	client, mock, cleanup := newMockClient(t)
 	defer cleanup()
 
 	rows := sqlmock.NewRows([]string{"id", "name", "email"}).AddRow(int64(1), "Yusuke", "y@example.com")
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name, email FROM users WHERE id = ? LIMIT ?")).
+	mock.ExpectQuery("SELECT id, name, email FROM users WHERE id = ? LIMIT ?").
 		WithArgs(int64(1), 1).
 		WillReturnRows(rows)
 
@@ -135,7 +162,7 @@ func TestFirstScansUntaggedFieldsWithSnakeCaseNames(t *testing.T) {
 	defer cleanup()
 
 	rows := sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(1), "2026-07-13")
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, created_at FROM users WHERE id = ? LIMIT ?")).
+	mock.ExpectQuery("SELECT id, created_at FROM users WHERE id = ? LIMIT ?").
 		WithArgs(int64(1), 1).
 		WillReturnRows(rows)
 
@@ -154,7 +181,7 @@ func TestFirstUsesFieldsFromEmbeddedStruct(t *testing.T) {
 	defer cleanup()
 
 	rows := sqlmock.NewRows([]string{"id", "created_at", "name"}).AddRow(int64(1), "2026-07-13", "Yusuke")
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, created_at, name FROM users WHERE id = ? LIMIT ?")).
+	mock.ExpectQuery("SELECT id, created_at, name FROM users WHERE id = ? LIMIT ?").
 		WithArgs(int64(1), 1).
 		WillReturnRows(rows)
 
@@ -186,7 +213,7 @@ func TestFind(t *testing.T) {
 	rows := sqlmock.NewRows([]string{"id", "name", "email"}).
 		AddRow(int64(2), "Yusuke", "y@example.com").
 		AddRow(int64(3), "Yuki", "yuki@example.com")
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name, email FROM users WHERE name LIKE ? ORDER BY id DESC LIMIT ?")).
+	mock.ExpectQuery("SELECT id, name, email FROM users WHERE name LIKE ? ORDER BY id DESC LIMIT ?").
 		WithArgs("Yu%", 10).
 		WillReturnRows(rows)
 
@@ -217,7 +244,7 @@ func TestFindAllowsMySQLLimitWithOffset(t *testing.T) {
 	defer cleanup()
 
 	rows := sqlmock.NewRows([]string{"id", "name", "email"})
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name, email FROM users LIMIT ? OFFSET ?")).
+	mock.ExpectQuery("SELECT `id`, `name`, `email` FROM `users` LIMIT ? OFFSET ?").
 		WithArgs(20, 10).
 		WillReturnRows(rows)
 
@@ -233,7 +260,7 @@ func TestFindAllowsPostgresOffsetWithoutLimit(t *testing.T) {
 	defer cleanup()
 
 	rows := sqlmock.NewRows([]string{"id", "name", "email"})
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name, email FROM users OFFSET $1")).
+	mock.ExpectQuery(`SELECT "id", "name", "email" FROM "users" OFFSET $1`).
 		WithArgs(10).
 		WillReturnRows(rows)
 
@@ -250,7 +277,7 @@ func TestQueryExecutesSQLExactlyAsProvided(t *testing.T) {
 
 	query := "SELECT u.id AS user_id, p.title AS post_title FROM users u JOIN posts p ON p.user_id = u.id WHERE u.id = $1 AND p.metadata ? $2"
 	rows := sqlmock.NewRows([]string{"user_id", "post_title"}).AddRow(int64(1), "First post")
-	mock.ExpectQuery(regexp.QuoteMeta(query)).
+	mock.ExpectQuery(query).
 		WithArgs(int64(1), "published").
 		WillReturnRows(rows)
 
@@ -284,7 +311,7 @@ func TestQueryUsesTransaction(t *testing.T) {
 	defer cleanup()
 
 	mock.ExpectBegin()
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT name FROM users WHERE id = ?")).
+	mock.ExpectQuery("SELECT name FROM users WHERE id = ?").
 		WithArgs(int64(1)).
 		WillReturnRows(sqlmock.NewRows([]string{"name"}).AddRow("Yusuke"))
 	mock.ExpectCommit()
@@ -318,7 +345,7 @@ func TestCreate(t *testing.T) {
 	client, mock, cleanup := newMockClient(t)
 	defer cleanup()
 
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO users (name, email) VALUES (?, ?)")).
+	mock.ExpectExec("INSERT INTO users (name, email) VALUES (?, ?)").
 		WithArgs("Yusuke", "y@example.com").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
@@ -326,20 +353,224 @@ func TestCreate(t *testing.T) {
 	if err := client.Create(context.Background(), &user); err != nil {
 		t.Fatalf("Create returned error: %v", err)
 	}
+	if user.ID != 1 {
+		t.Fatalf("expected generated ID 1 to be written back, got %d", user.ID)
+	}
 	assertExpectations(t, mock)
+}
+
+func TestCreateWritesBackLastInsertID(t *testing.T) {
+	client, mock, cleanup := newMockClientWithDriver(t, "mysql")
+	defer cleanup()
+
+	mock.ExpectExec("INSERT INTO `users` (`name`, `email`) VALUES (?, ?)").
+		WithArgs("Yusuke", "y@example.com").
+		WillReturnResult(sqlmock.NewResult(42, 1))
+
+	user := testUser{Name: "Yusuke", Email: "y@example.com"}
+	if err := client.Create(context.Background(), &user); err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	if user.ID != 42 {
+		t.Fatalf("expected generated ID 42 to be written back, got %d", user.ID)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestCreateWritesBackPostgresReturningKey(t *testing.T) {
+	client, mock, cleanup := newMockClientWithDriver(t, "postgres")
+	defer cleanup()
+
+	mock.ExpectQuery(`INSERT INTO "users" ("name", "email") VALUES ($1, $2) RETURNING "id"`).
+		WithArgs("Yusuke", "y@example.com").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(42)))
+
+	user := testUser{Name: "Yusuke", Email: "y@example.com"}
+	if err := client.Create(context.Background(), &user); err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	if user.ID != 42 {
+		t.Fatalf("expected generated ID 42 to be written back, got %d", user.ID)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestCreateWritesBackNonIntegerPostgresKey(t *testing.T) {
+	client, mock, cleanup := newMockClientWithDriver(t, "postgres")
+	defer cleanup()
+
+	mock.ExpectQuery(`INSERT INTO "users" ("name") VALUES ($1) RETURNING "id"`).
+		WithArgs("Yusuke").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("7f1c0e0a-0000-4000-8000-000000000001"))
+
+	user := stringKeyUser{Name: "Yusuke"}
+	if err := client.Create(context.Background(), &user); err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	if user.ID != "7f1c0e0a-0000-4000-8000-000000000001" {
+		t.Fatalf("expected generated key to be written back, got %q", user.ID)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestCreateKeepsExplicitPrimaryKey(t *testing.T) {
+	client, mock, cleanup := newMockClientWithDriver(t, "postgres")
+	defer cleanup()
+
+	mock.ExpectExec(`INSERT INTO "users" ("id", "name", "email") VALUES ($1, $2, $3)`).
+		WithArgs(int64(7), "Yusuke", "y@example.com").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	user := testUser{ID: 7, Name: "Yusuke", Email: "y@example.com"}
+	if err := client.Create(context.Background(), &user); err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	if user.ID != 7 {
+		t.Fatalf("expected explicit ID 7 to be kept, got %d", user.ID)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestCreateAcceptsNonPointerModel(t *testing.T) {
+	client, mock, cleanup := newMockClientWithDriver(t, "postgres")
+	defer cleanup()
+
+	// A struct value cannot receive the generated key, so no RETURNING clause is added.
+	mock.ExpectExec(`INSERT INTO "users" ("name", "email") VALUES ($1, $2)`).
+		WithArgs("Yusuke", "y@example.com").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	if err := client.Create(context.Background(), testUser{Name: "Yusuke", Email: "y@example.com"}); err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestCreateSucceedsWhenPostgresReturnsNoRow(t *testing.T) {
+	client, mock, cleanup := newMockClientWithDriver(t, "postgres")
+	defer cleanup()
+
+	mock.ExpectQuery(`INSERT INTO "users" ("name", "email") VALUES ($1, $2) RETURNING "id"`).
+		WithArgs("Yusuke", "y@example.com").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+
+	user := testUser{Name: "Yusuke", Email: "y@example.com"}
+	if err := client.Create(context.Background(), &user); err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	if user.ID != 0 {
+		t.Fatalf("expected ID to stay zero, got %d", user.ID)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestCreateSucceedsWhenDriverHasNoLastInsertID(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	mock.ExpectExec("INSERT INTO users (name, email) VALUES (?, ?)").
+		WithArgs("Yusuke", "y@example.com").
+		WillReturnResult(sqlmock.NewErrorResult(errors.New("LastInsertId is not supported by this driver")))
+
+	user := testUser{Name: "Yusuke", Email: "y@example.com"}
+	if err := client.Create(context.Background(), &user); err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	if user.ID != 0 {
+		t.Fatalf("expected ID to stay zero, got %d", user.ID)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestCreateWritesBackOnlyKeysTheFieldCanHold(t *testing.T) {
+	t.Run("unsigned field", func(t *testing.T) {
+		client, mock, cleanup := newMockClient(t)
+		defer cleanup()
+
+		mock.ExpectExec("INSERT INTO users (name) VALUES (?)").
+			WithArgs("Yusuke").
+			WillReturnResult(sqlmock.NewResult(42, 1))
+
+		user := unsignedKeyUser{Name: "Yusuke"}
+		if err := client.Create(context.Background(), &user); err != nil {
+			t.Fatalf("Create returned error: %v", err)
+		}
+		if user.ID != 42 {
+			t.Fatalf("expected generated ID 42 to be written back, got %d", user.ID)
+		}
+		assertExpectations(t, mock)
+	})
+
+	t.Run("overflowing field", func(t *testing.T) {
+		client, mock, cleanup := newMockClient(t)
+		defer cleanup()
+
+		mock.ExpectExec("INSERT INTO users (name) VALUES (?)").
+			WithArgs("Yusuke").
+			WillReturnResult(sqlmock.NewResult(300, 1))
+
+		user := smallKeyUser{Name: "Yusuke"}
+		if err := client.Create(context.Background(), &user); err != nil {
+			t.Fatalf("Create returned error: %v", err)
+		}
+		if user.ID != 0 {
+			t.Fatalf("expected ID to stay zero because 300 overflows int8, got %d", user.ID)
+		}
+		assertExpectations(t, mock)
+	})
+
+	t.Run("non-integer field", func(t *testing.T) {
+		client, mock, cleanup := newMockClient(t)
+		defer cleanup()
+
+		mock.ExpectExec("INSERT INTO users (name) VALUES (?)").
+			WithArgs("Yusuke").
+			WillReturnResult(sqlmock.NewResult(42, 1))
+
+		user := stringKeyUser{Name: "Yusuke"}
+		if err := client.Create(context.Background(), &user); err != nil {
+			t.Fatalf("Create returned error: %v", err)
+		}
+		if user.ID != "" {
+			t.Fatalf("expected ID to stay empty, got %q", user.ID)
+		}
+		assertExpectations(t, mock)
+	})
 }
 
 func TestCreateHandlesNilEmbeddedStructPointer(t *testing.T) {
 	client, mock, cleanup := newMockClient(t)
 	defer cleanup()
 
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO users (name) VALUES (?)")).
+	mock.ExpectExec("INSERT INTO users (name) VALUES (?)").
 		WithArgs("Yusuke").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
 	user := embeddedUser{Name: "Yusuke"}
 	if err := client.Create(context.Background(), &user); err != nil {
 		t.Fatalf("Create returned error: %v", err)
+	}
+	if user.EmbeddedFields == nil || user.ID != 1 {
+		t.Fatalf("expected generated ID 1 to be written into the embedded struct, got %+v", user.EmbeddedFields)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestCreateFailureLeavesModelUntouched(t *testing.T) {
+	client, mock, cleanup := newMockClientWithDriver(t, "postgres")
+	defer cleanup()
+
+	expectedErr := errors.New("insert failed")
+	mock.ExpectQuery(`INSERT INTO "users" ("name") VALUES ($1) RETURNING "id"`).
+		WithArgs("Yusuke").
+		WillReturnError(expectedErr)
+
+	user := embeddedUser{Name: "Yusuke"}
+	if err := client.Create(context.Background(), &user); !errors.Is(err, expectedErr) {
+		t.Fatalf("expected %v, got %v", expectedErr, err)
+	}
+	if user.EmbeddedFields != nil {
+		t.Fatalf("expected the embedded struct to stay nil, got %+v", user.EmbeddedFields)
 	}
 	assertExpectations(t, mock)
 }
@@ -348,13 +579,52 @@ func TestUpdate(t *testing.T) {
 	client, mock, cleanup := newMockClient(t)
 	defer cleanup()
 
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE users SET name = ?, email = ? WHERE id = ?")).
+	mock.ExpectExec("UPDATE users SET name = ?, email = ? WHERE id = ?").
 		WithArgs("Yusuke", "new@example.com", int64(1)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	user := testUser{ID: 1, Name: "Yusuke", Email: "new@example.com"}
-	if err := client.Update(context.Background(), &user); err != nil {
+	affected, err := client.Update(context.Background(), &user)
+	if err != nil {
 		t.Fatalf("Update returned error: %v", err)
+	}
+	if affected != 1 {
+		t.Fatalf("expected 1 row affected, got %d", affected)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestUpdateReportsWhenNoRowMatches(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	mock.ExpectExec("UPDATE users SET name = ?, email = ? WHERE id = ?").
+		WithArgs("Yusuke", "new@example.com", int64(404)).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+
+	user := testUser{ID: 404, Name: "Yusuke", Email: "new@example.com"}
+	affected, err := client.Update(context.Background(), &user)
+	if err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+	if affected != 0 {
+		t.Fatalf("expected 0 rows affected, got %d", affected)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestUpdateReturnsRowsAffectedError(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	expectedErr := errors.New("RowsAffected is not supported by this driver")
+	mock.ExpectExec("UPDATE users SET name = ?, email = ? WHERE id = ?").
+		WithArgs("Yusuke", "new@example.com", int64(1)).
+		WillReturnResult(sqlmock.NewErrorResult(expectedErr))
+
+	user := testUser{ID: 1, Name: "Yusuke", Email: "new@example.com"}
+	if _, err := client.Update(context.Background(), &user); !errors.Is(err, expectedErr) {
+		t.Fatalf("expected %v, got %v", expectedErr, err)
 	}
 	assertExpectations(t, mock)
 }
@@ -364,23 +634,134 @@ func TestUpdateRejectsUnsupportedMutationOption(t *testing.T) {
 	defer cleanup()
 
 	user := testUser{ID: 1, Name: "Yusuke", Email: "new@example.com"}
-	err := client.Update(context.Background(), &user, Limit(1))
+	_, err := client.Update(context.Background(), &user, Limit(1))
 	if !errors.Is(err, ErrUnsupportedOption) {
 		t.Fatalf("expected ErrUnsupportedOption, got %v", err)
 	}
 }
 
-func TestUpdateAllowsWhereOption(t *testing.T) {
+func TestUpdateRequiresPrimaryKeyOrWhere(t *testing.T) {
 	client, mock, cleanup := newMockClient(t)
 	defer cleanup()
 
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE users SET name = ?, email = ? WHERE email = ?")).
-		WithArgs("Yusuke", "new@example.com", "old@example.com").
+	_, err := client.Update(context.Background(), &testUser{Name: "Yusuke", Email: "new@example.com"})
+	if !errors.Is(err, ErrMissingWhere) {
+		t.Fatalf("expected ErrMissingWhere, got %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestUpdateWithWhereRequiresColumns(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	// Without Columns this would set email to "" on every matching row.
+	_, err := client.Update(context.Background(), &testUser{Name: "Archived"}, Where("Email", Like("%@old.example.com")))
+	if !errors.Is(err, ErrMissingColumns) {
+		t.Fatalf("expected ErrMissingColumns, got %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestUpdateWithWhereWritesOnlyNamedColumns(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	mock.ExpectExec("UPDATE users SET name = ? WHERE email LIKE ?").
+		WithArgs("Archived", "%@old.example.com").
+		WillReturnResult(sqlmock.NewResult(0, 3))
+
+	affected, err := client.Update(context.Background(), &testUser{Name: "Archived"}, Columns("Name"), Where("Email", Like("%@old.example.com")))
+	if err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+	if affected != 3 {
+		t.Fatalf("expected 3 rows affected, got %d", affected)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestUpdateColumnsByPrimaryKey(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	mock.ExpectExec("UPDATE users SET name = ? WHERE id = ?").
+		WithArgs("New Name", int64(1)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
-	user := testUser{Name: "Yusuke", Email: "new@example.com"}
-	if err := client.Update(context.Background(), &user, Where("Email", Eq("old@example.com"))); err != nil {
+	user := testUser{ID: 1, Name: "New Name"}
+	if _, err := client.Update(context.Background(), &user, Columns("Name")); err != nil {
 		t.Fatalf("Update returned error: %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestUpdateColumnsWritesZeroValueOfOmitEmptyField(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	mock.ExpectExec("UPDATE users SET nickname = ? WHERE id = ?").
+		WithArgs("", int64(7)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	user := upsertTaggedUser{ID: 7}
+	if _, err := client.Update(context.Background(), &user, Columns("Nickname")); err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestUpdateColumnsAcceptsColumnNamesAndIgnoresDuplicates(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	mock.ExpectExec("UPDATE users SET email = ?, name = ? WHERE id = ?").
+		WithArgs("new@example.com", "Yusuke", int64(1)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	user := testUser{ID: 1, Name: "Yusuke", Email: "new@example.com"}
+	if _, err := client.Update(context.Background(), &user, Columns("email", "Name"), Columns("Email")); err != nil {
+		t.Fatalf("Update returned error: %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestUpdateColumnsRejectsUnknownField(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	user := testUser{ID: 1, Name: "Yusuke"}
+	_, err := client.Update(context.Background(), &user, Columns("Nickname"))
+	if !errors.Is(err, ErrUnknownField) {
+		t.Fatalf("expected ErrUnknownField, got %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestUpdateColumnsRejectsFieldsUpdateMustNotWrite(t *testing.T) {
+	for _, field := range []string{"ID", "CreatedAt", "Ignored"} {
+		t.Run(field, func(t *testing.T) {
+			client, mock, cleanup := newMockClient(t)
+			defer cleanup()
+
+			user := upsertTaggedUser{ID: 7, Name: "Yusuke"}
+			_, err := client.Update(context.Background(), &user, Columns(field))
+			if !errors.Is(err, ErrColumnNotUpdatable) {
+				t.Fatalf("expected ErrColumnNotUpdatable, got %v", err)
+			}
+			assertExpectations(t, mock)
+		})
+	}
+}
+
+func TestColumnsRequiresAtLeastOneField(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	user := testUser{ID: 1, Name: "Yusuke"}
+	_, err := client.Update(context.Background(), &user, Columns())
+	if !errors.Is(err, ErrNoColumns) {
+		t.Fatalf("expected ErrNoColumns, got %v", err)
 	}
 	assertExpectations(t, mock)
 }
@@ -390,9 +771,24 @@ func TestUpdateRejectsPrimaryKeyWithWhere(t *testing.T) {
 	defer cleanup()
 
 	user := testUser{ID: 1, Name: "Yusuke", Email: "new@example.com"}
-	err := client.Update(context.Background(), &user, Where("Email", Eq("old@example.com")))
+	_, err := client.Update(context.Background(), &user, Columns("Name"), Where("Email", Eq("old@example.com")))
 	if !errors.Is(err, ErrPrimaryKeyWithWhere) {
 		t.Fatalf("expected ErrPrimaryKeyWithWhere, got %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestUpdateQuotesIdentifiers(t *testing.T) {
+	client, mock, cleanup := newMockClientWithDriver(t, "postgres")
+	defer cleanup()
+
+	mock.ExpectExec(`UPDATE "users" SET "name" = $1, "email" = $2 WHERE "id" = $3`).
+		WithArgs("Yusuke", "new@example.com", int64(1)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	user := testUser{ID: 1, Name: "Yusuke", Email: "new@example.com"}
+	if _, err := client.Update(context.Background(), &user); err != nil {
+		t.Fatalf("Update returned error: %v", err)
 	}
 	assertExpectations(t, mock)
 }
@@ -401,7 +797,7 @@ func TestCreateOrUpdateUsesPostgresAtomicUpsert(t *testing.T) {
 	client, mock, cleanup := newMockClientWithDriver(t, "postgres")
 	defer cleanup()
 
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO users (id, name, email) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET name = $4, email = $5")).
+	mock.ExpectExec(`INSERT INTO "users" ("id", "name", "email") VALUES ($1, $2, $3) ON CONFLICT ("id") DO UPDATE SET "name" = $4, "email" = $5`).
 		WithArgs(int64(1), "Yusuke", "new@example.com", "Yusuke", "new@example.com").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
@@ -416,7 +812,7 @@ func TestCreateOrUpdateUsesMySQLAtomicUpsert(t *testing.T) {
 	client, mock, cleanup := newMockClientWithDriver(t, "mysql")
 	defer cleanup()
 
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO users (id, name, email) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE name = ?, email = ?")).
+	mock.ExpectExec("INSERT INTO `users` (`id`, `name`, `email`) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE `name` = ?, `email` = ?").
 		WithArgs(int64(1), "Yusuke", "new@example.com", "Yusuke", "new@example.com").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
@@ -431,7 +827,7 @@ func TestCreateOrUpdateCreatesWhenPrimaryKeyIsZero(t *testing.T) {
 	client, mock, cleanup := newMockClient(t)
 	defer cleanup()
 
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO users (name, email) VALUES (?, ?)")).
+	mock.ExpectExec("INSERT INTO users (name, email) VALUES (?, ?)").
 		WithArgs("Yusuke", "y@example.com").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
@@ -458,7 +854,7 @@ func TestCreateOrUpdateHonorsColumnWriteOptions(t *testing.T) {
 	client, mock, cleanup := newMockClientWithDriver(t, "postgres")
 	defer cleanup()
 
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO users (id, name, created_at) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET name = $4, updated_at = $5")).
+	mock.ExpectExec(`INSERT INTO "users" ("id", "name", "created_at") VALUES ($1, $2, $3) ON CONFLICT ("id") DO UPDATE SET "name" = $4, "updated_at" = $5`).
 		WithArgs(int64(7), "Yusuke", "created", "Yusuke", "updated").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
@@ -479,7 +875,7 @@ func TestCreateOrUpdatePostgresCompositePrimaryKey(t *testing.T) {
 	client, mock, cleanup := newMockClientWithDriver(t, "postgres")
 	defer cleanup()
 
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT (org_id, user_id) DO UPDATE SET role = $4")).
+	mock.ExpectExec(`INSERT INTO "memberships" ("org_id", "user_id", "role") VALUES ($1, $2, $3) ON CONFLICT ("org_id", "user_id") DO UPDATE SET "role" = $4`).
 		WithArgs(int64(10), int64(20), "owner", "owner").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
@@ -494,7 +890,7 @@ func TestCreateOrUpdatePostgresDoesNothingWhenNoUpdateColumns(t *testing.T) {
 	client, mock, cleanup := newMockClientWithDriver(t, "postgres")
 	defer cleanup()
 
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO users (id) VALUES ($1) ON CONFLICT (id) DO NOTHING")).
+	mock.ExpectExec(`INSERT INTO "users" ("id") VALUES ($1) ON CONFLICT ("id") DO NOTHING`).
 		WithArgs(int64(1)).
 		WillReturnResult(sqlmock.NewResult(1, 0))
 
@@ -509,7 +905,7 @@ func TestCreateOrUpdateMySQLNoOpWhenNoUpdateColumns(t *testing.T) {
 	client, mock, cleanup := newMockClientWithDriver(t, "mysql")
 	defer cleanup()
 
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO users (id) VALUES (?) ON DUPLICATE KEY UPDATE id = id")).
+	mock.ExpectExec("INSERT INTO `users` (`id`) VALUES (?) ON DUPLICATE KEY UPDATE `id` = `id`").
 		WithArgs(int64(1)).
 		WillReturnResult(sqlmock.NewResult(1, 0))
 
@@ -524,13 +920,35 @@ func TestDelete(t *testing.T) {
 	client, mock, cleanup := newMockClient(t)
 	defer cleanup()
 
-	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM users WHERE id = ?")).
+	mock.ExpectExec("DELETE FROM users WHERE id = ?").
 		WithArgs(int64(1)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	user := testUser{ID: 1}
-	if err := client.Delete(context.Background(), &user); err != nil {
+	affected, err := client.Delete(context.Background(), &user)
+	if err != nil {
 		t.Fatalf("Delete returned error: %v", err)
+	}
+	if affected != 1 {
+		t.Fatalf("expected 1 row affected, got %d", affected)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestDeleteReportsWhenNoRowMatches(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	mock.ExpectExec("DELETE FROM users WHERE id = ?").
+		WithArgs(int64(404)).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+
+	affected, err := client.Delete(context.Background(), &testUser{ID: 404})
+	if err != nil {
+		t.Fatalf("Delete returned error: %v", err)
+	}
+	if affected != 0 {
+		t.Fatalf("expected 0 rows affected, got %d", affected)
 	}
 	assertExpectations(t, mock)
 }
@@ -540,23 +958,49 @@ func TestDeleteRejectsUnsupportedMutationOption(t *testing.T) {
 	defer cleanup()
 
 	user := testUser{ID: 1}
-	err := client.Delete(context.Background(), &user, OrderBy("ID", Desc))
+	_, err := client.Delete(context.Background(), &user, OrderBy("ID", Desc))
 	if !errors.Is(err, ErrUnsupportedOption) {
 		t.Fatalf("expected ErrUnsupportedOption, got %v", err)
 	}
+}
+
+func TestDeleteRejectsColumns(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	_, err := client.Delete(context.Background(), &testUser{ID: 1}, Columns("Name"))
+	if !errors.Is(err, ErrUnsupportedOption) {
+		t.Fatalf("expected ErrUnsupportedOption, got %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestDeleteRequiresPrimaryKeyOrWhere(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	_, err := client.Delete(context.Background(), &testUser{})
+	if !errors.Is(err, ErrMissingWhere) {
+		t.Fatalf("expected ErrMissingWhere, got %v", err)
+	}
+	assertExpectations(t, mock)
 }
 
 func TestDeleteAllowsWhereOption(t *testing.T) {
 	client, mock, cleanup := newMockClient(t)
 	defer cleanup()
 
-	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM users WHERE email = ?")).
+	mock.ExpectExec("DELETE FROM users WHERE email = ?").
 		WithArgs("y@example.com").
-		WillReturnResult(sqlmock.NewResult(0, 1))
+		WillReturnResult(sqlmock.NewResult(0, 2))
 
 	var user testUser
-	if err := client.Delete(context.Background(), &user, Where("Email", Eq("y@example.com"))); err != nil {
+	affected, err := client.Delete(context.Background(), &user, Where("Email", Eq("y@example.com")))
+	if err != nil {
 		t.Fatalf("Delete returned error: %v", err)
+	}
+	if affected != 2 {
+		t.Fatalf("expected 2 rows affected, got %d", affected)
 	}
 	assertExpectations(t, mock)
 }
@@ -565,11 +1009,178 @@ func TestDeleteRejectsPartialCompositePrimaryKeyWithWhere(t *testing.T) {
 	client, mock, cleanup := newMockClient(t)
 	defer cleanup()
 
-	err := client.Delete(context.Background(), &membership{OrgID: 1}, Where("Role", Eq("guest")))
+	_, err := client.Delete(context.Background(), &membership{OrgID: 1}, Where("Role", Eq("guest")))
 	if !errors.Is(err, ErrPrimaryKeyWithWhere) {
 		t.Fatalf("expected ErrPrimaryKeyWithWhere, got %v", err)
 	}
 	assertExpectations(t, mock)
+}
+
+func TestDeleteQuotesIdentifiers(t *testing.T) {
+	client, mock, cleanup := newMockClientWithDriver(t, "mysql")
+	defer cleanup()
+
+	mock.ExpectExec("DELETE FROM `memberships` WHERE `org_id` = ? AND `user_id` = ?").
+		WithArgs(int64(10), int64(20)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	if _, err := client.Delete(context.Background(), &membership{OrgID: 10, UserID: 20}); err != nil {
+		t.Fatalf("Delete returned error: %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestExecExecutesSQLExactlyAsProvided(t *testing.T) {
+	client, mock, cleanup := newMockClientWithDriver(t, "postgres")
+	defer cleanup()
+
+	query := "UPDATE users SET login_count = login_count + 1 WHERE id = $1 AND metadata ? $2"
+	mock.ExpectExec(query).
+		WithArgs(int64(1), "active").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	result, err := client.Exec(context.Background(), query, int64(1), "active")
+	if err != nil {
+		t.Fatalf("Exec returned error: %v", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		t.Fatalf("RowsAffected returned error: %v", err)
+	}
+	if affected != 1 {
+		t.Fatalf("expected 1 row affected, got %d", affected)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestExecUsesTransaction(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE users SET login_count = login_count + 1 WHERE id = ?").
+		WithArgs(int64(1)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	err := client.Transaction(context.Background(), func(tx *Client) error {
+		_, err := tx.Exec(context.Background(), "UPDATE users SET login_count = login_count + 1 WHERE id = ?", int64(1))
+		return err
+	})
+	if err != nil {
+		t.Fatalf("Transaction returned error: %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestNewTxRunsQueriesInsideCallerTransaction(t *testing.T) {
+	db, mock, cleanup := newMockDB(t, "mysql")
+	defer cleanup()
+
+	mock.ExpectBegin()
+	mock.ExpectExec("INSERT INTO `users` (`name`, `email`) VALUES (?, ?)").
+		WithArgs("Yusuke", "y@example.com").
+		WillReturnResult(sqlmock.NewResult(5, 1))
+	mock.ExpectQuery("SELECT `id`, `name`, `email` FROM `users` WHERE `id` = ? LIMIT ?").
+		WithArgs(int64(5), 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "email"}).AddRow(int64(5), "Yusuke", "y@example.com"))
+	mock.ExpectCommit()
+
+	tx, err := db.BeginTxx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTxx returned error: %v", err)
+	}
+	client := NewTx(tx)
+
+	user := testUser{Name: "Yusuke", Email: "y@example.com"}
+	if err := client.Create(context.Background(), &user); err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	loaded := testUser{ID: user.ID}
+	if err := client.First(context.Background(), &loaded); err != nil {
+		t.Fatalf("First returned error: %v", err)
+	}
+	if loaded.Email != "y@example.com" {
+		t.Fatalf("unexpected user: %+v", loaded)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit returned error: %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestNewTxKeepsCallerMapper(t *testing.T) {
+	db, mock, cleanup := newMockDB(t, "sqlmock")
+	defer cleanup()
+
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT id, created_at FROM users WHERE id = ? LIMIT ?").
+		WithArgs(int64(1), 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(1), "2026-07-13"))
+	mock.ExpectRollback()
+
+	tx, err := db.BeginTxx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTxx returned error: %v", err)
+	}
+	callerMapper := tx.Mapper
+	client := NewTx(tx)
+
+	user := untaggedUser{ID: 1}
+	if err := client.First(context.Background(), &user); err != nil {
+		t.Fatalf("First returned error: %v", err)
+	}
+	if user.CreatedAt != "2026-07-13" {
+		t.Fatalf("expected CreatedAt to be scanned with the snake_case mapping, got %+v", user)
+	}
+	if tx.Mapper != callerMapper {
+		t.Fatal("NewTx must not replace the caller's mapper")
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback returned error: %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestNewTxTransactionJoinsCallerTransaction(t *testing.T) {
+	db, mock, cleanup := newMockDB(t, "sqlmock")
+	defer cleanup()
+
+	// sqlrud must neither commit nor roll back a transaction the caller owns.
+	mock.ExpectBegin()
+	mock.ExpectExec("INSERT INTO users (name, email) VALUES (?, ?)").
+		WithArgs("Yusuke", "y@example.com").
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectRollback()
+
+	tx, err := db.BeginTxx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTxx returned error: %v", err)
+	}
+
+	expectedErr := errors.New("stop")
+	err = NewTx(tx).Transaction(context.Background(), func(inner *Client) error {
+		if err := inner.Create(context.Background(), &testUser{Name: "Yusuke", Email: "y@example.com"}); err != nil {
+			return err
+		}
+		return expectedErr
+	})
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("expected %v, got %v", expectedErr, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback returned error: %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestNewTxPanicsOnNilTransaction(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected NewTx to panic on a nil transaction")
+		}
+	}()
+	NewTx(nil)
 }
 
 func TestNestedTransactionJoinsOuterTransaction(t *testing.T) {
@@ -578,7 +1189,7 @@ func TestNestedTransactionJoinsOuterTransaction(t *testing.T) {
 
 	expectedErr := errors.New("stop")
 	mock.ExpectBegin()
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO users (name, email) VALUES (?, ?)")).
+	mock.ExpectExec("INSERT INTO users (name, email) VALUES (?, ?)").
 		WithArgs("Yusuke", "y@example.com").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectRollback()
@@ -603,7 +1214,7 @@ func TestTransactionRollsBackOnError(t *testing.T) {
 
 	expectedErr := errors.New("stop")
 	mock.ExpectBegin()
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO users (name, email) VALUES (?, ?)")).
+	mock.ExpectExec("INSERT INTO users (name, email) VALUES (?, ?)").
 		WithArgs("Yusuke", "y@example.com").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectRollback()
@@ -625,7 +1236,7 @@ func TestTransactionRollsBackOnPanic(t *testing.T) {
 	defer cleanup()
 
 	mock.ExpectBegin()
-	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO users (name, email) VALUES (?, ?)")).
+	mock.ExpectExec("INSERT INTO users (name, email) VALUES (?, ?)").
 		WithArgs("Yusuke", "y@example.com").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectRollback()
@@ -644,6 +1255,94 @@ func TestTransactionRollsBackOnPanic(t *testing.T) {
 		}
 		panic("stop")
 	})
+}
+
+func TestTransactionRollsBackOnGoexit(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	mock.ExpectBegin()
+	mock.ExpectRollback()
+
+	// t.FailNow, and so t.Fatal and testify's require, end the goroutine with runtime.Goexit,
+	// which is neither a returned error nor a panic.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = client.Transaction(context.Background(), func(tx *Client) error {
+			runtime.Goexit()
+			return nil
+		})
+	}()
+	<-done
+
+	assertExpectations(t, mock)
+}
+
+func TestTransactionReturnsCommitError(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	expectedErr := errors.New("commit failed")
+	mock.ExpectBegin()
+	mock.ExpectCommit().WillReturnError(expectedErr)
+
+	err := client.Transaction(context.Background(), func(tx *Client) error {
+		return nil
+	})
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("expected %v, got %v", expectedErr, err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestTransactionJoinsRollbackErrorWithCallbackError(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	expectedErr := errors.New("stop")
+	rollbackErr := errors.New("rollback failed")
+	mock.ExpectBegin()
+	mock.ExpectRollback().WillReturnError(rollbackErr)
+
+	err := client.Transaction(context.Background(), func(tx *Client) error {
+		return expectedErr
+	})
+	if !errors.Is(err, expectedErr) || !errors.Is(err, rollbackErr) {
+		t.Fatalf("expected both %v and %v, got %v", expectedErr, rollbackErr, err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestTransactionReturnsBeginError(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	expectedErr := errors.New("begin failed")
+	mock.ExpectBegin().WillReturnError(expectedErr)
+
+	called := false
+	err := client.Transaction(context.Background(), func(tx *Client) error {
+		called = true
+		return nil
+	})
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("expected %v, got %v", expectedErr, err)
+	}
+	if called {
+		t.Fatal("the callback must not run when the transaction cannot begin")
+	}
+	assertExpectations(t, mock)
+}
+
+func TestTransactionRejectsNilFunction(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	if err := client.Transaction(context.Background(), nil); err == nil {
+		t.Fatal("expected an error for a nil transaction function")
+	}
+	assertExpectations(t, mock)
 }
 
 func TestModelRejectsDuplicateColumn(t *testing.T) {
@@ -670,10 +1369,19 @@ func newMockClient(t *testing.T) (*Client, sqlmock.Sqlmock, func()) {
 	return newMockClientWithDriver(t, "sqlmock")
 }
 
-func newMockClientWithDriver(t *testing.T, driverName string) (*Client, sqlmock.Sqlmock, func()) {
+func newMockClientWithDriver(t *testing.T, driverName string, options ...Option) (*Client, sqlmock.Sqlmock, func()) {
 	t.Helper()
 
-	db, mock, err := sqlmock.New()
+	db, mock, cleanup := newMockDB(t, driverName)
+	return New(db, options...), mock, cleanup
+}
+
+func newMockDB(t *testing.T, driverName string) (*sqlx.DB, sqlmock.Sqlmock, func()) {
+	t.Helper()
+
+	// Compare SQL for equality. sqlmock's default matcher treats the expectation as an unanchored
+	// regexp, which would accept a statement with extra clauses around the expected text.
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
 	if err != nil {
 		t.Fatalf("failed to create sqlmock: %v", err)
 	}
@@ -682,7 +1390,7 @@ func newMockClientWithDriver(t *testing.T, driverName string) (*Client, sqlmock.
 	cleanup := func() {
 		_ = sqlxDB.Close()
 	}
-	return New(sqlxDB), mock, cleanup
+	return sqlxDB, mock, cleanup
 }
 
 func assertExpectations(t *testing.T, mock sqlmock.Sqlmock) {

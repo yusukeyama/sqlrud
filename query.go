@@ -102,6 +102,7 @@ type order struct {
 type queryOptions struct {
 	filters []filter
 	orders  []order
+	columns []string
 	limit   *int
 	offset  *int
 }
@@ -121,6 +122,19 @@ func OrderBy(field string, direction Direction) QueryOption {
 			return fmt.Errorf("%w: order direction %q", ErrInvalidIdentifier, direction)
 		}
 		options.orders = append(options.orders, order{field: field, direction: direction})
+		return nil
+	})
+}
+
+// Columns limits Update to the named fields. Each name can be a struct field name or db column name.
+// Named fields are written even when they hold the zero value, including fields tagged omitempty.
+// Update requires Columns when Where is used.
+func Columns(fields ...string) QueryOption {
+	return queryOptionFunc(func(options *queryOptions) error {
+		if len(fields) == 0 {
+			return fmt.Errorf("%w: Columns requires at least one field", ErrNoColumns)
+		}
+		options.columns = append(options.columns, fields...)
 		return nil
 	})
 }
@@ -160,6 +174,14 @@ func collectOptions(queryOptionsList []QueryOption) (queryOptions, error) {
 	return options, nil
 }
 
+func (options queryOptions) validateFind() error {
+	if len(options.columns) > 0 {
+		return fmt.Errorf("%w: Columns is only supported by Update", ErrUnsupportedOption)
+	}
+	return nil
+}
+
+// validateMutation rejects options that Update and Delete would otherwise silently ignore.
 func (options queryOptions) validateMutation() error {
 	if len(options.orders) > 0 {
 		return fmt.Errorf("%w: OrderBy is only supported by Find", ErrUnsupportedOption)
@@ -173,13 +195,23 @@ func (options queryOptions) validateMutation() error {
 	return nil
 }
 
-func buildSelect(info *modelInfo, options queryOptions, dialect dialect) (string, []any, error) {
-	if dialect == dialectMySQL && options.offset != nil && options.limit == nil {
+func (options queryOptions) validateDelete() error {
+	if err := options.validateMutation(); err != nil {
+		return err
+	}
+	if len(options.columns) > 0 {
+		return fmt.Errorf("%w: Columns is only supported by Update", ErrUnsupportedOption)
+	}
+	return nil
+}
+
+func buildSelect(info *modelInfo, options queryOptions, dialect Dialect) (string, []any, error) {
+	if dialect == MySQL && options.offset != nil && options.limit == nil {
 		return "", nil, fmt.Errorf("%w: Offset without Limit is not supported by MySQL", ErrUnsupportedOption)
 	}
 
-	query := fmt.Sprintf("SELECT %s FROM %s", strings.Join(info.selectColumns(), ", "), info.table)
-	where, args, err := buildWhere(info, options.filters)
+	query := fmt.Sprintf("SELECT %s FROM %s", strings.Join(dialect.quoteAll(info.selectColumns()), ", "), dialect.quotePath(info.table))
+	where, args, err := buildWhere(info, options.filters, dialect)
 	if err != nil {
 		return "", nil, err
 	}
@@ -194,7 +226,7 @@ func buildSelect(info *modelInfo, options queryOptions, dialect dialect) (string
 			if err != nil {
 				return "", nil, err
 			}
-			orders = append(orders, fmt.Sprintf("%s %s", column, order.direction))
+			orders = append(orders, fmt.Sprintf("%s %s", dialect.quote(column), order.direction))
 		}
 		query += " ORDER BY " + strings.Join(orders, ", ")
 	}
@@ -211,7 +243,7 @@ func buildSelect(info *modelInfo, options queryOptions, dialect dialect) (string
 	return query, args, nil
 }
 
-func buildWhere(info *modelInfo, filters []filter) (string, []any, error) {
+func buildWhere(info *modelInfo, filters []filter, dialect Dialect) (string, []any, error) {
 	if len(filters) == 0 {
 		return "", nil, nil
 	}
@@ -223,7 +255,7 @@ func buildWhere(info *modelInfo, filters []filter) (string, []any, error) {
 		if err != nil {
 			return "", nil, err
 		}
-		clause, values, err := filter.predicate.build(column)
+		clause, values, err := filter.predicate.build(dialect.quote(column))
 		if err != nil {
 			return "", nil, err
 		}

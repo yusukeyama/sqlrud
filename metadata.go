@@ -26,6 +26,11 @@ type fieldInfo struct {
 	omitEmpty  bool
 }
 
+// updatable reports whether Update may write the field.
+func (field fieldInfo) updatable() bool {
+	return !field.primary && !field.readOnly && !field.createOnly
+}
+
 type modelInfo struct {
 	typ     reflect.Type
 	table   string
@@ -215,10 +220,16 @@ func appendModelFields(info *modelInfo, typ reflect.Type, prefix []int, columns 
 			continue
 		}
 
-		dbTag := parseDBTag(field.Tag.Get("db"))
+		rawDBTag, hasDBTag := field.Tag.Lookup("db")
+		dbTag := parseDBTag(rawDBTag)
 		compatOptions := parseTagOptions(field.Tag.Get("sqlrud"))
 		if dbTag.ignored || compatOptions.has("-") {
 			continue
+		}
+		// sqlx takes the column name from the db tag as written. Falling back to the field name here
+		// would make sqlrud write a column that sqlx cannot scan back.
+		if hasDBTag && dbTag.name == "" {
+			return fmt.Errorf("%w: field %s has a db tag without a column name; name it explicitly, such as db:%q", ErrInvalidIdentifier, field.Name, toSnakeCase(field.Name))
 		}
 
 		column := columnNameForField(field, dbTag)
@@ -288,13 +299,21 @@ func (info *modelInfo) selectColumns() []string {
 	return columns
 }
 
-func (info *modelInfo) resolveColumn(name string) (string, error) {
+func (info *modelInfo) resolveField(name string) (fieldInfo, error) {
 	field, ok := info.byName[name]
 	if !ok {
 		field, ok = info.byName[strings.ToLower(name)]
 	}
 	if !ok {
-		return "", fmt.Errorf("%w: %s", ErrUnknownField, name)
+		return fieldInfo{}, fmt.Errorf("%w: %s", ErrUnknownField, name)
+	}
+	return field, nil
+}
+
+func (info *modelInfo) resolveColumn(name string) (string, error) {
+	field, err := info.resolveField(name)
+	if err != nil {
+		return "", err
 	}
 	return field.column, nil
 }
@@ -325,7 +344,8 @@ func parseDBTag(tag string) dbTag {
 	}
 
 	parts := strings.Split(tag, ",")
-	name := strings.TrimSpace(parts[0])
+	// The name is used as written, without trimming, because sqlx scans rows by the same string.
+	name := parts[0]
 	if name == "-" {
 		return dbTag{ignored: true}
 	}
@@ -437,6 +457,21 @@ func fieldValueForModel(value reflect.Value, field fieldInfo) reflect.Value {
 		for value.Kind() == reflect.Pointer {
 			if value.IsNil() {
 				return reflect.Zero(field.typ)
+			}
+			value = value.Elem()
+		}
+		value = value.Field(index)
+	}
+	return value
+}
+
+// settableFieldForModel returns field of an addressable model value so it can be assigned,
+// allocating nil embedded struct pointers on the way.
+func settableFieldForModel(value reflect.Value, field fieldInfo) reflect.Value {
+	for _, index := range field.index {
+		for value.Kind() == reflect.Pointer {
+			if value.IsNil() {
+				value.Set(reflect.New(value.Type().Elem()))
 			}
 			value = value.Elem()
 		}
