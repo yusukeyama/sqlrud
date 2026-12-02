@@ -93,25 +93,26 @@ func TestCreateFailureLeavesModelUntouched(t *testing.T) {
 }
 
 func TestCreateWritesBackNonIntegerPostgresKey(t *testing.T) {
-	db := openPostgres(t)
-	db.createTable(t, documentsTable)
+	eachPostgres(t, func(t *testing.T, db *testDB) {
+		db.createTable(t, documentsTable)
 
-	// RETURNING hands back whatever the database generated, here a UUID, which LastInsertId cannot.
-	created := document{Title: "spec"}
-	if err := db.client.Create(db.ctx, &created); err != nil {
-		t.Fatalf("Create returned error: %v", err)
-	}
-	if len(created.ID) != len("00000000-0000-0000-0000-000000000000") {
-		t.Fatalf("expected a generated UUID to be written back, got %q", created.ID)
-	}
+		// RETURNING hands back whatever the database generated, here a UUID, which LastInsertId cannot.
+		created := document{Title: "spec"}
+		if err := db.client.Create(db.ctx, &created); err != nil {
+			t.Fatalf("Create returned error: %v", err)
+		}
+		if len(created.ID) != len("00000000-0000-0000-0000-000000000000") {
+			t.Fatalf("expected a generated UUID to be written back, got %q", created.ID)
+		}
 
-	loaded := document{ID: created.ID}
-	if err := db.client.First(db.ctx, &loaded); err != nil {
-		t.Fatalf("First returned error: %v", err)
-	}
-	if loaded != created {
-		t.Fatalf("expected %+v, got %+v", created, loaded)
-	}
+		loaded := document{ID: created.ID}
+		if err := db.client.First(db.ctx, &loaded); err != nil {
+			t.Fatalf("First returned error: %v", err)
+		}
+		if loaded != created {
+			t.Fatalf("expected %+v, got %+v", created, loaded)
+		}
+	})
 }
 
 func TestFirst(t *testing.T) {
@@ -285,6 +286,7 @@ func TestUpdateRowsAffectedForUnchangedRows(t *testing.T) {
 		oneOfThree int64
 	}{
 		{"postgres", openPostgres, 1, 3},
+		{"pgx", openPgx, 1, 3},
 		{"mysql", openMySQL, 0, 1},
 		{"mysql with clientFoundRows", openMySQLWithClientFoundRows, 1, 3},
 	}

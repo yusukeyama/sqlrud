@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/jmoiron/sqlx"
 	"github.com/lib/pq"
 	"github.com/lib/pq/pqerror"
@@ -20,7 +22,7 @@ import (
 )
 
 const (
-	// A database is tested only when its DSN is set.
+	// A database is tested only when its DSN is set. Both PostgreSQL drivers share one.
 	mysqlDSNEnv    = "SQLRUD_TEST_MYSQL_DSN"
 	postgresDSNEnv = "SQLRUD_TEST_POSTGRES_DSN"
 
@@ -32,6 +34,11 @@ const (
 	// an instrumented or wrapped driver is. sqlrud cannot detect a dialect from these names.
 	mysqlAliasDriver    = "sqlrud-integration-mysql"
 	postgresAliasDriver = "sqlrud-integration-postgres"
+	pgxAliasDriver      = "sqlrud-integration-pgx"
+
+	// SQLSTATE codes of the PostgreSQL errors the tests expect, the way pgx reports them.
+	pgUniqueViolation        = "23505"
+	pgReadOnlySQLTransaction = "25006"
 
 	testTimeout    = time.Minute
 	cleanupTimeout = 30 * time.Second
@@ -42,12 +49,15 @@ var errStop = errors.New("stop")
 func init() {
 	sql.Register(mysqlAliasDriver, &mysql.MySQLDriver{})
 	sql.Register(postgresAliasDriver, &pq.Driver{})
+	sql.Register(pgxAliasDriver, stdlib.GetDefaultDriver())
 }
 
-// engine is one kind of database the tests run against.
+// engine is one database, reached through one driver, that the tests run against.
 type engine struct {
-	// name is also the sqlx driver name sqlrud detects the dialect from.
-	name        string
+	// name labels the subtest.
+	name string
+	// driver is the sqlx driver name, which sqlrud detects the dialect from.
+	driver      string
 	dialect     sqlrud.Dialect
 	aliasDriver string
 	dsn         func(t *testing.T) string
@@ -56,17 +66,32 @@ type engine struct {
 var (
 	mysqlEngine = engine{
 		name:        "mysql",
+		driver:      "mysql",
 		dialect:     sqlrud.MySQL,
 		aliasDriver: mysqlAliasDriver,
 		dsn:         func(t *testing.T) string { return mysqlDSN(t, false) },
 	}
+	// postgresEngine reaches PostgreSQL through lib/pq.
 	postgresEngine = engine{
 		name:        "postgres",
+		driver:      "postgres",
 		dialect:     sqlrud.Postgres,
 		aliasDriver: postgresAliasDriver,
 		dsn:         postgresDSN,
 	}
-	engines = []engine{mysqlEngine, postgresEngine}
+	// pgxEngine reaches the same PostgreSQL server through pgx. pgx registers itself as "pgx"
+	// and as "pgx/v5". sqlx knows the placeholder style of the first name only, so the second
+	// is the one that works only because sqlrud detects the dialect itself.
+	pgxEngine = engine{
+		name:        "pgx",
+		driver:      "pgx/v5",
+		dialect:     sqlrud.Postgres,
+		aliasDriver: pgxAliasDriver,
+		dsn:         postgresDSN,
+	}
+
+	engines         = []engine{mysqlEngine, postgresEngine, pgxEngine}
+	postgresEngines = []engine{postgresEngine, pgxEngine}
 )
 
 // testDB is a connection to one real database.
@@ -79,29 +104,51 @@ type testDB struct {
 	client *sqlrud.Client
 }
 
-// eachDatabase runs test against every database that has a DSN.
+// eachDatabase runs test against every engine whose database has a DSN.
 func eachDatabase(t *testing.T, test func(t *testing.T, db *testDB)) {
+	t.Helper()
+	eachEngine(t, engines, test)
+}
+
+// eachPostgres runs a test of something only PostgreSQL has, through each of its drivers.
+func eachPostgres(t *testing.T, test func(t *testing.T, db *testDB)) {
+	t.Helper()
+	eachEngine(t, postgresEngines, test)
+}
+
+func eachEngine(t *testing.T, engines []engine, test func(t *testing.T, db *testDB)) {
 	t.Helper()
 	for _, engine := range engines {
 		t.Run(engine.name, func(t *testing.T) {
-			test(t, connect(t, engine, engine.name, engine.dsn(t)))
+			test(t, open(t, engine))
 		})
 	}
 }
 
+// open connects to engine under the driver name sqlrud detects its dialect from.
+func open(t *testing.T, engine engine) *testDB {
+	t.Helper()
+	return connect(t, engine, engine.driver, engine.dsn(t))
+}
+
 func openMySQL(t *testing.T) *testDB {
 	t.Helper()
-	return connect(t, mysqlEngine, mysqlEngine.name, mysqlDSN(t, false))
+	return open(t, mysqlEngine)
 }
 
 func openMySQLWithClientFoundRows(t *testing.T) *testDB {
 	t.Helper()
-	return connect(t, mysqlEngine, mysqlEngine.name, mysqlDSN(t, true))
+	return connect(t, mysqlEngine, mysqlEngine.driver, mysqlDSN(t, true))
 }
 
 func openPostgres(t *testing.T) *testDB {
 	t.Helper()
-	return connect(t, postgresEngine, postgresEngine.name, postgresDSN(t))
+	return open(t, postgresEngine)
+}
+
+func openPgx(t *testing.T) *testDB {
+	t.Helper()
+	return open(t, pgxEngine)
 }
 
 // connect opens dsn with the named driver and puts a sqlrud client on top.
@@ -311,6 +358,10 @@ func isUniqueViolation(err error) bool {
 	if errors.As(err, &mysqlErr) {
 		return mysqlErr.Number == 1062 // ER_DUP_ENTRY
 	}
+	var pgxErr *pgconn.PgError
+	if errors.As(err, &pgxErr) {
+		return pgxErr.Code == pgUniqueViolation
+	}
 	return pq.As(err, pqerror.UniqueViolation) != nil
 }
 
@@ -319,6 +370,10 @@ func isReadOnlyViolation(err error) bool {
 	var mysqlErr *mysql.MySQLError
 	if errors.As(err, &mysqlErr) {
 		return mysqlErr.Number == 1792 // ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION
+	}
+	var pgxErr *pgconn.PgError
+	if errors.As(err, &pgxErr) {
+		return pgxErr.Code == pgReadOnlySQLTransaction
 	}
 	return pq.As(err, pqerror.ReadOnlySQLTransaction) != nil
 }
