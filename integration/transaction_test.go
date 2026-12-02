@@ -179,6 +179,61 @@ func TestTransactionOptionsReachTheDatabase(t *testing.T) {
 	})
 }
 
+func TestForUpdateLocksTheRecordsItReads(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *testDB) {
+		db.createTable(t, usersTable)
+		users := seedUsers(t, db)
+		alice, bob := users[0], users[1]
+
+		// tryLock asks for the lock on a row from outside the transaction, through the pool,
+		// and gives up at once instead of waiting.
+		tryLock := func(id int64) error {
+			var locked int64
+			query := db.pick(
+				"SELECT id FROM users WHERE id = ? FOR UPDATE NOWAIT",
+				"SELECT id FROM users WHERE id = $1 FOR UPDATE NOWAIT",
+			)
+			return db.pool.GetContext(db.ctx, &locked, query, id)
+		}
+
+		err := db.client.Transaction(db.ctx, func(tx *sqlrud.Client) error {
+			// A plain read takes no lock, so the lock found below comes from ForUpdate.
+			if err := tx.First(db.ctx, &user{ID: alice.ID}); err != nil {
+				return fmt.Errorf("First: %w", err)
+			}
+			if err := tryLock(alice.ID); err != nil {
+				return fmt.Errorf("expected alice's row to be free after a plain read, got %w", err)
+			}
+
+			if err := tx.First(db.ctx, &user{ID: alice.ID}, sqlrud.ForUpdate()); err != nil {
+				return fmt.Errorf("First with ForUpdate: %w", err)
+			}
+			if err := tryLock(alice.ID); !isLockNotAvailable(err) {
+				return fmt.Errorf("expected First to lock alice's row, got %v", err)
+			}
+
+			var found []user
+			if err := tx.Find(db.ctx, &found, sqlrud.Where("ID", sqlrud.Eq(bob.ID)), sqlrud.ForUpdate()); err != nil {
+				return fmt.Errorf("Find with ForUpdate: %w", err)
+			}
+			if err := tryLock(bob.ID); !isLockNotAvailable(err) {
+				return fmt.Errorf("expected Find to lock bob's row, got %v", err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Transaction returned error: %v", err)
+		}
+
+		// The locks end with the transaction.
+		for _, locked := range []user{alice, bob} {
+			if err := tryLock(locked.ID); err != nil {
+				t.Fatalf("expected %s's row to be free after the transaction, got %v", locked.Name, err)
+			}
+		}
+	})
+}
+
 func TestNewTxRunsInsideCallerTransaction(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, db *testDB) {
 		db.createTable(t, usersTable)
