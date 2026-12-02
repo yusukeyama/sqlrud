@@ -31,8 +31,9 @@ column names, operators, ORDER BY direction, upsert clauses) with
    which parts are identifiers and where each identifier comes from.
 3. Walk the checklist below. For every item, trace from a public API
    (`Find`, `First`, `Create`, `Update`, `CreateOrUpdate`, `Delete`,
-   `Query`, `Where`, `OrderBy`, `Limit`, `Offset`, `TableName()`) to the
-   SQL string. Do not report an issue without that trace.
+   `Query`, `Exec`, `Where`, `OrderBy`, `Columns`, `Limit`, `Offset`,
+   `TableName()`) to the SQL string. Do not report an issue without that
+   trace.
 4. If you suspect a bug, prove it with a test using `go-sqlmock` (see
    `client_test.go` for the existing style) and run it. Do not commit the
    test unless asked.
@@ -40,9 +41,14 @@ column names, operators, ORDER BY direction, upsert clauses) with
 ## Checklist
 
 ### Identifier injection
-- `Where(field, ...)` and `OrderBy(field, ...)`: is `field` resolved only
-  against the model's known columns, or can an arbitrary string reach the
-  query? Check the error path returns `ErrInvalidIdentifier`.
+- `Where(field, ...)`, `OrderBy(field, ...)`, and `Columns(fields...)`: is
+  each field resolved only against the model's known columns, or can an
+  arbitrary string reach the query? Check the error path returns
+  `ErrInvalidIdentifier`.
+- Quoting (`Dialect.quote` in `dialect.go`) wraps identifiers for
+  PostgreSQL and MySQL without escaping. It is only safe while
+  `validIdentifier` rejects quote characters: confirm no identifier reaches
+  a query without that validation.
 - `OrderBy` direction: limited to `Asc` / `Desc`?
 - `TableName()` and `db` tags: these come from the library user's code,
   not end users, but check whether they are validated or quoted and note
@@ -71,9 +77,9 @@ column names, operators, ORDER BY direction, upsert clauses) with
   placeholders, not formatted into the string?
 
 ### Raw queries
-- `Query(ctx, query, args...)`: the API itself is a pass-through. Check
-  that the README and doc comment tell callers to use placeholders and
-  never concatenate input.
+- `Query(ctx, query, args...)` and `Exec(ctx, query, args...)`: the APIs
+  themselves are pass-throughs. Check that the README and doc comments
+  tell callers to use placeholders and never concatenate input.
 
 ### Placeholder rebinding
 - `rebind` / `dialectForDriver`: for unknown drivers, is the fallback

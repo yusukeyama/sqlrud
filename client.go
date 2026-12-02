@@ -9,30 +9,55 @@ import (
 	"strings"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/jmoiron/sqlx/reflectx"
 )
+
+// snakeCaseMapper maps struct fields to columns the same way model metadata does.
+// Every Client shares it so sqlx builds its reflection cache once per model type.
+var snakeCaseMapper = reflectx.NewMapperFunc("db", toSnakeCase)
 
 // Client runs CRUD operations through sqlx.
 type Client struct {
 	db       *sqlx.DB
 	ext      sqlx.ExtContext
 	bindType int
-	dialect  dialect
+	dialect  Dialect
 }
 
 // New creates a Client that executes queries through db.
-func New(db *sqlx.DB) *Client {
+// The SQL dialect is detected from the sqlx driver name unless WithDialect is given.
+func New(db *sqlx.DB, options ...Option) *Client {
 	if db == nil {
 		panic("sqlrud: nil *sqlx.DB")
 	}
 	driverName := db.DriverName()
+	dialect := resolveDialect(driverName, options)
 	// Use a private sqlx wrapper so sqlrud's field mapping does not mutate the caller's DB.
 	mappedDB := sqlx.NewDb(db.DB, driverName)
-	mappedDB.MapperFunc(toSnakeCase)
+	mappedDB.Mapper = snakeCaseMapper
 	return &Client{
 		db:       mappedDB,
 		ext:      mappedDB,
-		bindType: sqlx.BindType(driverName),
-		dialect:  dialectForDriver(driverName),
+		bindType: dialect.bindType(driverName),
+		dialect:  dialect,
+	}
+}
+
+// NewTx creates a Client that executes queries inside tx.
+// The caller keeps ownership of tx and must commit or roll it back.
+// Transaction and TransactionOptions called on the returned Client join tx.
+func NewTx(tx *sqlx.Tx, options ...Option) *Client {
+	if tx == nil || tx.Tx == nil {
+		panic("sqlrud: nil *sqlx.Tx")
+	}
+	driverName := tx.DriverName()
+	dialect := resolveDialect(driverName, options)
+	// Use a private sqlx wrapper so sqlrud's field mapping does not mutate the caller's Tx.
+	mappedTx := &sqlx.Tx{Tx: tx.Tx, Mapper: snakeCaseMapper}
+	return &Client{
+		ext:      mappedTx,
+		bindType: dialect.bindType(driverName),
+		dialect:  dialect,
 	}
 }
 
@@ -43,7 +68,7 @@ func (client *Client) First(ctx context.Context, destination any) error {
 		return err
 	}
 
-	filters, args, ok, err := primaryFilters(info, value)
+	filters, args, ok, err := client.primaryFilters(info, value)
 	if err != nil {
 		return err
 	}
@@ -51,7 +76,7 @@ func (client *Client) First(ctx context.Context, destination any) error {
 		return ErrMissingPrimaryValue
 	}
 
-	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s LIMIT ?", strings.Join(info.selectColumns(), ", "), info.table, strings.Join(filters, " AND "))
+	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s LIMIT ?", client.columnList(info.selectColumns()), client.table(info), strings.Join(filters, " AND "))
 	args = append(args, 1)
 
 	return sqlx.GetContext(ctx, client.ext, destination, client.rebind(query), args...)
@@ -66,6 +91,9 @@ func (client *Client) Find(ctx context.Context, destination any, options ...Quer
 
 	queryOptions, err := collectOptions(options)
 	if err != nil {
+		return err
+	}
+	if err := queryOptions.validateFind(); err != nil {
 		return err
 	}
 
@@ -83,7 +111,14 @@ func (client *Client) Query(ctx context.Context, query string, args ...any) (*sq
 	return client.ext.QueryxContext(ctx, query, args...)
 }
 
+// Exec executes query exactly as provided and returns its result.
+// Use it for writes the model CRUD API does not cover. Placeholders must use the database's native syntax.
+func (client *Client) Exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return client.ext.ExecContext(ctx, query, args...)
+}
+
 // Create inserts model.
+// When model is a pointer and its auto-generated primary key is zero, Create writes the generated key back to model.
 func (client *Client) Create(ctx context.Context, model any) error {
 	info, value, err := modelInfoForValue(model)
 	if err != nil {
@@ -95,46 +130,61 @@ func (client *Client) Create(ctx context.Context, model any) error {
 		return ErrNoColumns
 	}
 
-	placeholders := make([]string, len(columns))
-	for index := range placeholders {
-		placeholders[index] = "?"
+	query := client.insertQuery(info, columns)
+	generated := generatedKeyFields(info, value)
+	if client.dialect == Postgres && len(generated) > 0 {
+		return client.createReturning(ctx, query, args, value, generated)
 	}
 
-	query := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", info.table, strings.Join(columns, ", "), strings.Join(placeholders, ", "))
-	_, err = client.ext.ExecContext(ctx, client.rebind(query), args...)
-	return err
-}
-
-// Update updates model by primary key or by explicit Where conditions.
-func (client *Client) Update(ctx context.Context, model any, options ...QueryOption) error {
-	info, value, err := modelInfoForValue(model)
+	result, err := client.ext.ExecContext(ctx, client.rebind(query), args...)
 	if err != nil {
 		return err
 	}
+	// LastInsertId reports a single generated key, so it cannot fill a composite one.
+	if len(generated) == 1 {
+		setLastInsertID(value, generated[0], result)
+	}
+	return nil
+}
 
-	columns, args := updateColumns(info, value)
-	if len(columns) == 0 {
-		return ErrNoColumns
+// Update updates model by its primary key and returns the number of rows affected.
+// With Columns it writes only the named fields. With Where it updates every matching row instead of
+// the row identified by the primary key, and Columns is required.
+// If the driver cannot report affected rows, its error is returned even though the statement ran.
+func (client *Client) Update(ctx context.Context, model any, options ...QueryOption) (int64, error) {
+	info, value, err := modelInfoForValue(model)
+	if err != nil {
+		return 0, err
 	}
 
 	queryOptions, err := collectOptions(options)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	where, whereArgs, err := mutationWhere(info, value, queryOptions)
+	if err := queryOptions.validateMutation(); err != nil {
+		return 0, err
+	}
+
+	where, whereArgs, err := client.mutationWhere(info, value, queryOptions)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	// Without Columns the model's zero values would overwrite every column of every matching row.
+	if len(queryOptions.filters) > 0 && len(queryOptions.columns) == 0 {
+		return 0, ErrMissingColumns
 	}
 
-	sets := make([]string, 0, len(columns))
-	for _, column := range columns {
-		sets = append(sets, column+" = ?")
+	columns, args, err := updateColumns(info, value, queryOptions.columns)
+	if err != nil {
+		return 0, err
+	}
+	if len(columns) == 0 {
+		return 0, ErrNoColumns
 	}
 
-	query := fmt.Sprintf("UPDATE %s SET %s WHERE %s", info.table, strings.Join(sets, ", "), where)
+	query := fmt.Sprintf("UPDATE %s SET %s WHERE %s", client.table(info), client.assignments(columns), where)
 	args = append(args, whereArgs...)
-	_, err = client.ext.ExecContext(ctx, client.rebind(query), args...)
-	return err
+	return client.execRowsAffected(ctx, query, args)
 }
 
 // CreateOrUpdate inserts model or atomically updates it on primary key conflict.
@@ -144,7 +194,7 @@ func (client *Client) CreateOrUpdate(ctx context.Context, model any) error {
 		return err
 	}
 
-	_, _, ok, err := primaryFilters(info, value)
+	_, _, ok, err := client.primaryFilters(info, value)
 	if err != nil {
 		return err
 	}
@@ -157,7 +207,10 @@ func (client *Client) CreateOrUpdate(ctx context.Context, model any) error {
 		return ErrNoColumns
 	}
 
-	setColumns, updateArgs := updateColumns(info, value)
+	setColumns, updateArgs, err := updateColumns(info, value, nil)
+	if err != nil {
+		return err
+	}
 	query, args, err := client.buildUpsert(info, insertColumns, insertArgs, setColumns, updateArgs)
 	if err != nil {
 		return err
@@ -167,25 +220,29 @@ func (client *Client) CreateOrUpdate(ctx context.Context, model any) error {
 	return err
 }
 
-// Delete deletes model by primary key or by explicit Where conditions.
-func (client *Client) Delete(ctx context.Context, model any, options ...QueryOption) error {
+// Delete deletes model by its primary key, or every row matching Where, and returns the number of rows affected.
+// If the driver cannot report affected rows, its error is returned even though the statement ran.
+func (client *Client) Delete(ctx context.Context, model any, options ...QueryOption) (int64, error) {
 	info, value, err := modelInfoForValue(model)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	queryOptions, err := collectOptions(options)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	where, args, err := mutationWhere(info, value, queryOptions)
-	if err != nil {
-		return err
+	if err := queryOptions.validateDelete(); err != nil {
+		return 0, err
 	}
 
-	query := fmt.Sprintf("DELETE FROM %s WHERE %s", info.table, where)
-	_, err = client.ext.ExecContext(ctx, client.rebind(query), args...)
-	return err
+	where, args, err := client.mutationWhere(info, value, queryOptions)
+	if err != nil {
+		return 0, err
+	}
+
+	query := fmt.Sprintf("DELETE FROM %s WHERE %s", client.table(info), where)
+	return client.execRowsAffected(ctx, query, args)
 }
 
 // Transaction runs fn in a transaction. Returning an error from fn rolls back the transaction.
@@ -215,25 +272,25 @@ func (client *Client) TransactionOptions(ctx context.Context, options *sql.TxOpt
 		dialect:  client.dialect,
 	}
 
+	// returned stays false when fn panics or calls runtime.Goexit, so every exit path
+	// other than a successful commit rolls the transaction back.
+	returned := false
 	defer func() {
-		if recovered := recover(); recovered != nil {
-			_ = tx.Rollback()
-			panic(recovered)
+		if returned && err == nil {
+			return
 		}
-		if err != nil {
-			rollbackErr := tx.Rollback()
-			if rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
-				err = errors.Join(err, rollbackErr)
-			}
+		rollbackErr := tx.Rollback()
+		if returned && rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+			err = errors.Join(err, rollbackErr)
 		}
 	}()
 
-	if err = fn(txClient); err != nil {
+	err = fn(txClient)
+	returned = true
+	if err != nil {
 		return err
 	}
-
-	err = tx.Commit()
-	return err
+	return tx.Commit()
 }
 
 func (client *Client) rebind(query string) string {
@@ -243,54 +300,123 @@ func (client *Client) rebind(query string) string {
 	return sqlx.Rebind(client.bindType, query)
 }
 
-type dialect string
+func (client *Client) table(info *modelInfo) string {
+	return client.dialect.quotePath(info.table)
+}
 
-const (
-	dialectUnknown  dialect = ""
-	dialectPostgres dialect = "postgres"
-	dialectMySQL    dialect = "mysql"
-)
+func (client *Client) columnList(columns []string) string {
+	return strings.Join(client.dialect.quoteAll(columns), ", ")
+}
 
-func dialectForDriver(driverName string) dialect {
-	switch strings.ToLower(driverName) {
-	case "postgres", "pgx":
-		return dialectPostgres
-	case "mysql":
-		return dialectMySQL
-	default:
-		return dialectUnknown
+func (client *Client) insertQuery(info *modelInfo, columns []string) string {
+	placeholders := make([]string, len(columns))
+	for index := range placeholders {
+		placeholders[index] = "?"
 	}
+	return fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", client.table(info), client.columnList(columns), strings.Join(placeholders, ", "))
+}
+
+func (client *Client) assignments(columns []string) string {
+	sets := make([]string, 0, len(columns))
+	for _, column := range columns {
+		sets = append(sets, client.dialect.quote(column)+" = ?")
+	}
+	return strings.Join(sets, ", ")
+}
+
+func (client *Client) execRowsAffected(ctx context.Context, query string, args []any) (int64, error) {
+	result, err := client.ext.ExecContext(ctx, client.rebind(query), args...)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+// createReturning runs an INSERT with RETURNING and writes the generated keys back to the model.
+func (client *Client) createReturning(ctx context.Context, query string, args []any, value reflect.Value, generated []fieldInfo) error {
+	columns := make([]string, len(generated))
+	scanned := make([]reflect.Value, len(generated))
+	destinations := make([]any, len(generated))
+	for index, field := range generated {
+		columns[index] = field.column
+		// Scan into temporaries so a failed insert leaves the model untouched.
+		scanned[index] = reflect.New(field.typ)
+		destinations[index] = scanned[index].Interface()
+	}
+
+	query += " RETURNING " + client.columnList(columns)
+	err := client.ext.QueryRowxContext(ctx, client.rebind(query), args...).Scan(destinations...)
+	if errors.Is(err, sql.ErrNoRows) {
+		// The statement ran but returned no row, for example when a trigger skipped the insert.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	for index, field := range generated {
+		settableFieldForModel(value, field).Set(scanned[index].Elem())
+	}
+	return nil
 }
 
 func (client *Client) buildUpsert(info *modelInfo, insertColumns []string, insertArgs []any, setColumns []string, updateArgs []any) (string, []any, error) {
+	query := client.insertQuery(info, insertColumns)
+
 	switch client.dialect {
-	case dialectPostgres:
-		return buildPostgresUpsert(info, insertColumns, setColumns), appendArgs(insertArgs, updateArgs), nil
-	case dialectMySQL:
-		return buildMySQLUpsert(info, insertColumns, setColumns), appendArgs(insertArgs, updateArgs), nil
+	case Postgres:
+		query += fmt.Sprintf(" ON CONFLICT (%s)", client.columnList(primaryColumns(info)))
+		if len(setColumns) == 0 {
+			return query + " DO NOTHING", insertArgs, nil
+		}
+		return query + " DO UPDATE SET " + client.assignments(setColumns), appendArgs(insertArgs, updateArgs), nil
+	case MySQL:
+		if len(setColumns) == 0 {
+			column := client.dialect.quote(info.primary[0].column)
+			return query + fmt.Sprintf(" ON DUPLICATE KEY UPDATE %s = %s", column, column), insertArgs, nil
+		}
+		return query + " ON DUPLICATE KEY UPDATE " + client.assignments(setColumns), appendArgs(insertArgs, updateArgs), nil
 	default:
 		return "", nil, ErrUnsupportedDialect
 	}
 }
 
-func buildPostgresUpsert(info *modelInfo, insertColumns []string, setColumns []string) string {
-	query := insertQuery(info, insertColumns)
-	query += fmt.Sprintf(" ON CONFLICT (%s)", strings.Join(primaryColumns(info), ", "))
-
-	if len(setColumns) == 0 {
-		return query + " DO NOTHING"
+func (client *Client) mutationWhere(info *modelInfo, value reflect.Value, options queryOptions) (string, []any, error) {
+	if len(options.filters) > 0 {
+		// Reject a set primary key so Where never silently widens a mutation meant for one row.
+		if hasPrimaryValue(info, value) {
+			return "", nil, ErrPrimaryKeyWithWhere
+		}
+		return buildWhere(info, options.filters, client.dialect)
 	}
 
-	return query + " DO UPDATE SET " + strings.Join(assignments(setColumns), ", ")
+	filters, args, ok, err := client.primaryFilters(info, value)
+	if err != nil {
+		return "", nil, err
+	}
+	if !ok {
+		return "", nil, ErrMissingWhere
+	}
+	return strings.Join(filters, " AND "), args, nil
 }
 
-func buildMySQLUpsert(info *modelInfo, insertColumns []string, setColumns []string) string {
-	query := insertQuery(info, insertColumns)
-	if len(setColumns) == 0 {
-		return query + fmt.Sprintf(" ON DUPLICATE KEY UPDATE %s = %s", info.primary[0].column, info.primary[0].column)
+func (client *Client) primaryFilters(info *modelInfo, value reflect.Value) ([]string, []any, bool, error) {
+	if len(info.primary) == 0 {
+		return nil, nil, false, ErrMissingPrimaryKey
 	}
 
-	return query + " ON DUPLICATE KEY UPDATE " + strings.Join(assignments(setColumns), ", ")
+	filters := make([]string, 0, len(info.primary))
+	args := make([]any, 0, len(info.primary))
+	for _, field := range info.primary {
+		fieldValue := fieldValueForModel(value, field)
+		if isZero(fieldValue) {
+			return nil, nil, false, nil
+		}
+		filters = append(filters, client.dialect.quote(field.column)+" = ?")
+		args = append(args, fieldValue.Interface())
+	}
+
+	return filters, args, true, nil
 }
 
 func appendArgs(first []any, second []any) []any {
@@ -298,22 +424,6 @@ func appendArgs(first []any, second []any) []any {
 	args = append(args, first...)
 	args = append(args, second...)
 	return args
-}
-
-func insertQuery(info *modelInfo, columns []string) string {
-	placeholders := make([]string, len(columns))
-	for index := range placeholders {
-		placeholders[index] = "?"
-	}
-	return fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", info.table, strings.Join(columns, ", "), strings.Join(placeholders, ", "))
-}
-
-func assignments(columns []string) []string {
-	sets := make([]string, 0, len(columns))
-	for _, column := range columns {
-		sets = append(sets, column+" = ?")
-	}
-	return sets
 }
 
 func primaryColumns(info *modelInfo) []string {
@@ -346,46 +456,91 @@ func createColumns(info *modelInfo, value reflect.Value) ([]string, []any) {
 	return columns, args
 }
 
-func updateColumns(info *modelInfo, value reflect.Value) ([]string, []any) {
-	columns := make([]string, 0, len(info.fields))
-	args := make([]any, 0, len(info.fields))
-	for _, field := range info.fields {
-		if field.primary || field.readOnly || field.createOnly {
-			continue
-		}
+// updateColumns returns the columns and values Update writes.
+// With no selection it writes every updatable field, skipping omitempty fields that are zero.
+// With a selection it writes exactly the named fields, zero values included.
+func updateColumns(info *modelInfo, value reflect.Value, selected []string) ([]string, []any, error) {
+	if len(selected) == 0 {
+		columns := make([]string, 0, len(info.fields))
+		args := make([]any, 0, len(info.fields))
+		for _, field := range info.fields {
+			if !field.updatable() {
+				continue
+			}
 
-		fieldValue := fieldValueForModel(value, field)
-		if field.omitEmpty && isZero(fieldValue) {
+			fieldValue := fieldValueForModel(value, field)
+			if field.omitEmpty && isZero(fieldValue) {
+				continue
+			}
+
+			columns = append(columns, field.column)
+			args = append(args, fieldValue.Interface())
+		}
+		return columns, args, nil
+	}
+
+	columns := make([]string, 0, len(selected))
+	args := make([]any, 0, len(selected))
+	seen := make(map[string]bool, len(selected))
+	for _, name := range selected {
+		field, err := info.resolveField(name)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !field.updatable() {
+			return nil, nil, fmt.Errorf("%w: %s", ErrColumnNotUpdatable, name)
+		}
+		if seen[field.column] {
 			continue
 		}
+		seen[field.column] = true
 
 		columns = append(columns, field.column)
-		args = append(args, fieldValue.Interface())
+		args = append(args, fieldValueForModel(value, field).Interface())
 	}
-	return columns, args
+	return columns, args, nil
 }
 
-func mutationWhere(info *modelInfo, value reflect.Value, options queryOptions) (string, []any, error) {
-	if err := options.validateMutation(); err != nil {
-		return "", nil, err
+// generatedKeyFields returns the auto-generated primary key fields Create leaves to the database
+// and can write back. Writing back requires model to be passed as a pointer.
+func generatedKeyFields(info *modelInfo, value reflect.Value) []fieldInfo {
+	if !value.CanAddr() {
+		return nil
 	}
 
-	if len(options.filters) > 0 {
-		// Reject a set primary key so Where never silently widens a mutation meant for one row.
-		if hasPrimaryValue(info, value) {
-			return "", nil, ErrPrimaryKeyWithWhere
+	var fields []fieldInfo
+	for _, field := range info.primary {
+		if field.auto && isZero(fieldValueForModel(value, field)) {
+			fields = append(fields, field)
 		}
-		return buildWhere(info, options.filters)
+	}
+	return fields
+}
+
+// setLastInsertID writes result's last insert ID to field.
+// It does nothing when the driver reports no ID or the field cannot hold it.
+func setLastInsertID(value reflect.Value, field fieldInfo, result sql.Result) {
+	id, err := result.LastInsertId()
+	if err != nil || id <= 0 {
+		return
 	}
 
-	filters, args, ok, err := primaryFilters(info, value)
-	if err != nil {
-		return "", nil, err
+	key := reflect.New(field.typ).Elem()
+	switch key.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if key.OverflowInt(id) {
+			return
+		}
+		key.SetInt(id)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		if key.OverflowUint(uint64(id)) {
+			return
+		}
+		key.SetUint(uint64(id))
+	default:
+		return
 	}
-	if !ok {
-		return "", nil, ErrMissingWhere
-	}
-	return strings.Join(filters, " AND "), args, nil
+	settableFieldForModel(value, field).Set(key)
 }
 
 func hasPrimaryValue(info *modelInfo, value reflect.Value) bool {
@@ -395,23 +550,4 @@ func hasPrimaryValue(info *modelInfo, value reflect.Value) bool {
 		}
 	}
 	return false
-}
-
-func primaryFilters(info *modelInfo, value reflect.Value) ([]string, []any, bool, error) {
-	if len(info.primary) == 0 {
-		return nil, nil, false, ErrMissingPrimaryKey
-	}
-
-	filters := make([]string, 0, len(info.primary))
-	args := make([]any, 0, len(info.primary))
-	for _, field := range info.primary {
-		fieldValue := fieldValueForModel(value, field)
-		if isZero(fieldValue) {
-			return nil, nil, false, nil
-		}
-		filters = append(filters, field.column+" = ?")
-		args = append(args, fieldValue.Interface())
-	}
-
-	return filters, args, true, nil
 }
