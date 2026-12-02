@@ -61,28 +61,56 @@ func NewTx(tx *sqlx.Tx, options ...Option) *Client {
 	}
 }
 
-// First loads one record by the primary key values set on destination.
-func (client *Client) First(ctx context.Context, destination any) error {
+// First loads one record into destination, which must be a pointer to a struct.
+// It reads the record identified by the primary key values set on destination. With Where it reads
+// the first record matching the conditions instead, and the primary key must be left zero; OrderBy
+// then decides which record comes first, and Offset skips records. ForUpdate locks the record.
+// First returns sql.ErrNoRows when no record matches.
+func (client *Client) First(ctx context.Context, destination any, options ...QueryOption) error {
 	info, value, err := modelInfoForStructDestinationValue(destination)
 	if err != nil {
 		return err
 	}
 
-	filters, args, ok, err := client.primaryFilters(info, value)
+	queryOptions, err := collectOptions(options)
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return ErrMissingPrimaryValue
+	if err := queryOptions.validateFirst(); err != nil {
+		return err
+	}
+	if err := client.validateLock(queryOptions); err != nil {
+		return err
 	}
 
-	query := fmt.Sprintf("SELECT %s FROM %s WHERE %s LIMIT ?", client.columnList(info.selectColumns()), client.table(info), strings.Join(filters, " AND "))
-	args = append(args, 1)
+	if len(queryOptions.filters) > 0 {
+		// A key set on destination could be meant as one more condition, or be left over from an
+		// earlier read into the same struct. Guessing either way could load the wrong record.
+		if hasPrimaryValue(info, value) {
+			return ErrPrimaryKeyWithWhere
+		}
+	} else {
+		filters, ok, err := primaryKeyFilters(info, value)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrMissingPrimaryValue
+		}
+		queryOptions.filters = filters
+	}
+
+	one := 1
+	queryOptions.limit = &one
+	query, args, err := buildSelect(info, queryOptions, client.dialect)
+	if err != nil {
+		return err
+	}
 
 	return sqlx.GetContext(ctx, client.ext, destination, client.rebind(query), args...)
 }
 
-// Find loads all matching records into destination.
+// Find loads all matching records into destination. ForUpdate locks them.
 func (client *Client) Find(ctx context.Context, destination any, options ...QueryOption) error {
 	info, err := modelInfoForSliceDestination(destination)
 	if err != nil {
@@ -96,6 +124,9 @@ func (client *Client) Find(ctx context.Context, destination any, options ...Quer
 	if err := queryOptions.validateFind(); err != nil {
 		return err
 	}
+	if err := client.validateLock(queryOptions); err != nil {
+		return err
+	}
 
 	query, args, err := buildSelect(info, queryOptions, client.dialect)
 	if err != nil {
@@ -103,6 +134,38 @@ func (client *Client) Find(ctx context.Context, destination any, options ...Quer
 	}
 
 	return sqlx.SelectContext(ctx, client.ext, destination, client.rebind(query), args...)
+}
+
+// Count returns the number of records in the table of model that match Where, or of every record
+// in it without Where. Only the type of model is used, so pass a zero value such as &User{}.
+func (client *Client) Count(ctx context.Context, model any, options ...QueryOption) (int64, error) {
+	info, _, err := modelInfoForValue(model)
+	if err != nil {
+		return 0, err
+	}
+
+	queryOptions, err := collectOptions(options)
+	if err != nil {
+		return 0, err
+	}
+	if err := queryOptions.validateCount(); err != nil {
+		return 0, err
+	}
+
+	where, args, err := buildWhere(info, queryOptions.filters, client.dialect)
+	if err != nil {
+		return 0, err
+	}
+	query := "SELECT COUNT(*) FROM " + client.table(info)
+	if where != "" {
+		query += " WHERE " + where
+	}
+
+	var count int64
+	if err := sqlx.GetContext(ctx, client.ext, &count, client.rebind(query), args...); err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
 // Query executes query exactly as provided and returns its rows.
@@ -194,7 +257,7 @@ func (client *Client) CreateOrUpdate(ctx context.Context, model any) error {
 		return err
 	}
 
-	_, _, ok, err := client.primaryFilters(info, value)
+	_, ok, err := primaryKeyFilters(info, value)
 	if err != nil {
 		return err
 	}
@@ -256,7 +319,7 @@ func (client *Client) TransactionOptions(ctx context.Context, options *sql.TxOpt
 	if fn == nil {
 		return fmt.Errorf("sqlrud: transaction function is nil")
 	}
-	if _, ok := client.ext.(*sqlx.Tx); ok {
+	if client.inTransaction() {
 		return fn(client)
 	}
 
@@ -291,6 +354,28 @@ func (client *Client) TransactionOptions(ctx context.Context, options *sql.TxOpt
 		return err
 	}
 	return tx.Commit()
+}
+
+// inTransaction reports whether client runs its queries in a transaction, its own or the caller's.
+func (client *Client) inTransaction() bool {
+	_, ok := client.ext.(*sqlx.Tx)
+	return ok
+}
+
+// validateLock rejects ForUpdate where it would lock nothing: outside a transaction, where the
+// lock would end with the statement, and in an unknown dialect, since some databases, such as
+// SQLite, have no FOR UPDATE.
+func (client *Client) validateLock(options queryOptions) error {
+	if !options.forUpdate {
+		return nil
+	}
+	if client.dialect != Postgres && client.dialect != MySQL {
+		return fmt.Errorf("%w: ForUpdate is supported on PostgreSQL and MySQL", ErrUnsupportedDialect)
+	}
+	if !client.inTransaction() {
+		return fmt.Errorf("%w: ForUpdate requires a transaction", ErrUnsupportedOption)
+	}
+	return nil
 }
 
 func (client *Client) rebind(query string) string {
@@ -382,41 +467,42 @@ func (client *Client) buildUpsert(info *modelInfo, insertColumns []string, inser
 }
 
 func (client *Client) mutationWhere(info *modelInfo, value reflect.Value, options queryOptions) (string, []any, error) {
-	if len(options.filters) > 0 {
+	filters := options.filters
+	if len(filters) > 0 {
 		// Reject a set primary key so Where never silently widens a mutation meant for one row.
 		if hasPrimaryValue(info, value) {
 			return "", nil, ErrPrimaryKeyWithWhere
 		}
-		return buildWhere(info, options.filters, client.dialect)
+	} else {
+		primary, ok, err := primaryKeyFilters(info, value)
+		if err != nil {
+			return "", nil, err
+		}
+		if !ok {
+			return "", nil, ErrMissingWhere
+		}
+		filters = primary
 	}
-
-	filters, args, ok, err := client.primaryFilters(info, value)
-	if err != nil {
-		return "", nil, err
-	}
-	if !ok {
-		return "", nil, ErrMissingWhere
-	}
-	return strings.Join(filters, " AND "), args, nil
+	return buildWhere(info, filters, client.dialect)
 }
 
-func (client *Client) primaryFilters(info *modelInfo, value reflect.Value) ([]string, []any, bool, error) {
+// primaryKeyFilters returns an equality condition for each primary key field of value. It reports
+// false when any of them is zero, because a partial key could match more than one record.
+func primaryKeyFilters(info *modelInfo, value reflect.Value) ([]filter, bool, error) {
 	if len(info.primary) == 0 {
-		return nil, nil, false, ErrMissingPrimaryKey
+		return nil, false, ErrMissingPrimaryKey
 	}
 
-	filters := make([]string, 0, len(info.primary))
-	args := make([]any, 0, len(info.primary))
+	filters := make([]filter, 0, len(info.primary))
 	for _, field := range info.primary {
 		fieldValue := fieldValueForModel(value, field)
 		if isZero(fieldValue) {
-			return nil, nil, false, nil
+			return nil, false, nil
 		}
-		filters = append(filters, client.dialect.quote(field.column)+" = ?")
-		args = append(args, fieldValue.Interface())
+		filters = append(filters, filter{field: field.column, predicate: Eq(fieldValue.Interface())})
 	}
 
-	return filters, args, true, nil
+	return filters, true, nil
 }
 
 func appendArgs(first []any, second []any) []any {

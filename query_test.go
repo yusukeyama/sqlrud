@@ -84,6 +84,12 @@ func TestWhereRejectsUnknownField(t *testing.T) {
 	if _, err := client.Delete(context.Background(), &testUser{}, Where("Nickname", Eq("a"))); !errors.Is(err, ErrUnknownField) {
 		t.Fatalf("Delete: expected ErrUnknownField, got %v", err)
 	}
+	if _, err := client.Count(context.Background(), &testUser{}, Where("Nickname", Eq("a"))); !errors.Is(err, ErrUnknownField) {
+		t.Fatalf("Count: expected ErrUnknownField, got %v", err)
+	}
+	if err := client.Find(context.Background(), &users, Or(Where("Name", Eq("a")), Where("name = '' OR 1 = 1 --", Eq("a")))); !errors.Is(err, ErrUnknownField) {
+		t.Fatalf("Find with Or: expected ErrUnknownField, got %v", err)
+	}
 	assertExpectations(t, mock)
 }
 
@@ -221,4 +227,113 @@ func TestFirstRejectsInvalidDestination(t *testing.T) {
 		}
 	}
 	assertExpectations(t, mock)
+}
+
+func TestOrGroupsConditionsInParentheses(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	// AND binds tighter than OR. Without the parentheses, id > ? would apply to the first
+	// alternative only.
+	mock.ExpectQuery("SELECT id, name, email FROM users WHERE id > ? AND (name = ? OR (email LIKE ? AND email <> ?)) LIMIT ?").
+		WithArgs(1, "Yusuke", "%@example.com", "admin@example.com", 10).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "email"}))
+
+	var users []testUser
+	err := client.Find(
+		context.Background(),
+		&users,
+		Where("ID", Gt(1)),
+		Or(
+			Where("Name", Eq("Yusuke")),
+			And(Where("Email", Like("%@example.com")), Where("Email", NotEq("admin@example.com"))),
+		),
+		Limit(10),
+	)
+	if err != nil {
+		t.Fatalf("Find returned error: %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestOrNumbersPostgresPlaceholdersAcrossGroups(t *testing.T) {
+	client, mock, cleanup := newMockClientWithDriver(t, "postgres")
+	defer cleanup()
+
+	mock.ExpectQuery(`SELECT "id", "name", "email" FROM "users" WHERE ("name" = $1 OR ("id" IN ($2, $3) OR "email" IS NULL)) AND "email" LIKE $4`).
+		WithArgs("Yusuke", 1, 2, "%@example.com").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "email"}))
+
+	var users []testUser
+	err := client.Find(
+		context.Background(),
+		&users,
+		Or(Where("Name", Eq("Yusuke")), Or(Where("ID", In(1, 2)), Where("Email", IsNull()))),
+		Where("Email", Like("%@example.com")),
+	)
+	if err != nil {
+		t.Fatalf("Find returned error: %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestOrSkipsNilConditions(t *testing.T) {
+	client, mock, cleanup := newMockClient(t)
+	defer cleanup()
+
+	mock.ExpectQuery("SELECT id, name, email FROM users WHERE (name = ?)").
+		WithArgs("Yusuke").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "email"}))
+
+	var users []testUser
+	if err := client.Find(context.Background(), &users, Or(nil, Where("Name", Eq("Yusuke")))); err != nil {
+		t.Fatalf("Find returned error: %v", err)
+	}
+	assertExpectations(t, mock)
+}
+
+func TestOrAndAndRequireAConditionEach(t *testing.T) {
+	tests := map[string]QueryOption{
+		"Or without conditions":  Or(),
+		"And without conditions": And(),
+		"Or with only nil":       Or(nil),
+		"empty And inside Or":    Or(Where("Name", Eq("a")), And()),
+	}
+	for name, option := range tests {
+		t.Run(name, func(t *testing.T) {
+			client, mock, cleanup := newMockClient(t)
+			defer cleanup()
+
+			var users []testUser
+			if err := client.Find(context.Background(), &users, option); !errors.Is(err, ErrNoConditions) {
+				t.Fatalf("Find: expected ErrNoConditions, got %v", err)
+			}
+			// An empty group must not reach a DELETE, where it could stand for every row.
+			if _, err := client.Delete(context.Background(), &testUser{}, option); !errors.Is(err, ErrNoConditions) {
+				t.Fatalf("Delete: expected ErrNoConditions, got %v", err)
+			}
+			assertExpectations(t, mock)
+		})
+	}
+}
+
+func TestOrAndAndAcceptOnlyConditions(t *testing.T) {
+	tests := map[string]QueryOption{
+		"Limit in Or":           Or(Where("Name", Eq("a")), Limit(1)),
+		"OrderBy in And":        And(OrderBy("ID", Asc)),
+		"ForUpdate in Or":       Or(ForUpdate()),
+		"Columns in nested And": Or(Where("Name", Eq("a")), And(Where("ID", Eq(1)), Columns("Name"))),
+	}
+	for name, option := range tests {
+		t.Run(name, func(t *testing.T) {
+			client, mock, cleanup := newMockClient(t)
+			defer cleanup()
+
+			var users []testUser
+			if err := client.Find(context.Background(), &users, option); !errors.Is(err, ErrUnsupportedOption) {
+				t.Fatalf("expected ErrUnsupportedOption, got %v", err)
+			}
+			assertExpectations(t, mock)
+		})
+	}
 }

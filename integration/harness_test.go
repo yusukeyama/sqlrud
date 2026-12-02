@@ -39,6 +39,7 @@ const (
 	// SQLSTATE codes of the PostgreSQL errors the tests expect, the way pgx reports them.
 	pgUniqueViolation        = "23505"
 	pgReadOnlySQLTransaction = "25006"
+	pgLockNotAvailable       = "55P03"
 
 	testTimeout    = time.Minute
 	cleanupTimeout = 30 * time.Second
@@ -376,4 +377,18 @@ func isReadOnlyViolation(err error) bool {
 		return pgxErr.Code == pgReadOnlySQLTransaction
 	}
 	return pq.As(err, pqerror.ReadOnlySQLTransaction) != nil
+}
+
+// isLockNotAvailable reports whether err is the database refusing, as NOWAIT asks it to, to wait
+// for a row lock another transaction holds.
+func isLockNotAvailable(err error) bool {
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) {
+		return mysqlErr.Number == 3572 // ER_LOCK_NOWAIT
+	}
+	var pgxErr *pgconn.PgError
+	if errors.As(err, &pgxErr) {
+		return pgxErr.Code == pgLockNotAvailable
+	}
+	return pq.As(err, pqerror.LockNotAvailable) != nil
 }
