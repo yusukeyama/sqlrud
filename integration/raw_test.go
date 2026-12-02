@@ -115,24 +115,24 @@ func TestExecAndQueryUseTransaction(t *testing.T) {
 }
 
 func TestQueryKeepsPostgresQuestionMarkOperator(t *testing.T) {
-	db := openPostgres(t)
+	eachPostgres(t, func(t *testing.T, db *testDB) {
+		// Here "?" is the jsonb operator that tests for a key. sqlrud turns "?" into "$1" in the SQL
+		// it generates; doing the same to raw SQL would break this statement.
+		rows, err := db.client.Query(db.ctx, `SELECT '{"admin": true}'::jsonb ? $1`, "admin")
+		if err != nil {
+			t.Fatalf("Query returned error: %v", err)
+		}
+		defer rows.Close()
 
-	// Here "?" is the jsonb operator that tests for a key. sqlrud turns "?" into "$1" in the SQL
-	// it generates; doing the same to raw SQL would break this statement.
-	rows, err := db.client.Query(db.ctx, `SELECT '{"admin": true}'::jsonb ? $1`, "admin")
-	if err != nil {
-		t.Fatalf("Query returned error: %v", err)
-	}
-	defer rows.Close()
-
-	if !rows.Next() {
-		t.Fatalf("expected one row, rows returned error: %v", rows.Err())
-	}
-	var hasKey bool
-	if err := rows.Scan(&hasKey); err != nil {
-		t.Fatalf("Scan returned error: %v", err)
-	}
-	if !hasKey {
-		t.Fatal("expected the jsonb operator to find the key")
-	}
+		if !rows.Next() {
+			t.Fatalf("expected one row, rows returned error: %v", rows.Err())
+		}
+		var hasKey bool
+		if err := rows.Scan(&hasKey); err != nil {
+			t.Fatalf("Scan returned error: %v", err)
+		}
+		if !hasKey {
+			t.Fatal("expected the jsonb operator to find the key")
+		}
+	})
 }

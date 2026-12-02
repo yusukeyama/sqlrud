@@ -261,7 +261,7 @@ A `db` tag must name its column: write `db:"nickname,omitempty"`, not `db:",omit
 
 `go test ./...` runs the unit tests, which need no database.
 
-The integration tests run the public API against real MySQL and PostgreSQL servers. They live in the nested `integration` module, so the database drivers never become dependencies of sqlrud. A database is tested only when its DSN is set:
+The integration tests run the public API against real MySQL and PostgreSQL servers. PostgreSQL is tested through both lib/pq and pgx. The tests live in the nested `integration` module, so the database drivers never become dependencies of sqlrud. That module follows the current driver releases, so it needs Go 1.26 or later, while sqlrud itself still supports Go 1.22. A database is tested only when its DSN is set:
 
 ```sh
 docker run -d --name sqlrud-mysql -p 3306:3306 -e MYSQL_ROOT_PASSWORD=sqlrud -e MYSQL_DATABASE=sqlrud_test mysql:8.4

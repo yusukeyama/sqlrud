@@ -1,7 +1,9 @@
 // Package integration runs sqlrud's public API against real MySQL and PostgreSQL servers.
 //
 // It is a module of its own, so the database drivers it needs never become dependencies of
-// sqlrud. Each database is tested only when its DSN is set:
+// sqlrud. That also lets it follow the current driver releases, which need a newer Go than
+// sqlrud itself supports. PostgreSQL is tested through both lib/pq and pgx, on the same server.
+// Each database is tested only when its DSN is set:
 //
 //	SQLRUD_TEST_MYSQL_DSN='root:sqlrud@tcp(127.0.0.1:3306)/sqlrud_test'
 //	SQLRUD_TEST_POSTGRES_DSN='postgres://postgres:sqlrud@127.0.0.1:5432/sqlrud_test?sslmode=disable'
