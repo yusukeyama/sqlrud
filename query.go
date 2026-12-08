@@ -224,6 +224,8 @@ func Offset(offset int) QueryOption {
 // ForUpdate locks the records First or Find reads until the transaction ends, so that other
 // transactions wait to update, delete, or lock them. It requires a transaction, because outside
 // one the lock would end with the statement, and it is supported on PostgreSQL and MySQL.
+// On MySQL the table must use a transactional storage engine such as InnoDB: MyISAM tables do
+// not support transactions, so ForUpdate does not protect them.
 func ForUpdate() QueryOption {
 	return queryOptionFunc(func(options *queryOptions) error {
 		options.forUpdate = true

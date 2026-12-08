@@ -276,7 +276,7 @@ err := client.Transaction(ctx, func(tx *sqlrud.Client) error {
 })
 ```
 
-`ForUpdate` needs a transaction, started by `Transaction` or wrapped with `NewTx`, because outside one the lock would end with the statement; without one, `First` and `Find` return `ErrUnsupportedOption`. It is supported on PostgreSQL and MySQL, and other dialects return `ErrUnsupportedDialect`.
+`ForUpdate` needs a transaction, started by `Transaction` or wrapped with `NewTx`, because outside one the lock would end with the statement; without one, `First` and `Find` return `ErrUnsupportedOption`. It is supported on PostgreSQL and MySQL, and other dialects return `ErrUnsupportedDialect`. On MySQL, the table must use a transactional storage engine such as InnoDB, the default. MyISAM tables do not support transactions, so `ForUpdate` does not protect them.
 
 ## Tags
 
