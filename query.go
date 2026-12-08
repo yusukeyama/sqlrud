@@ -89,9 +89,14 @@ func (function queryOptionFunc) applyQuery(options *queryOptions) error {
 	return function(options)
 }
 
+// filter is one condition of a WHERE clause: a predicate on one field, or a group of filters that
+// And or Or joins.
 type filter struct {
 	field     string
 	predicate Predicate
+	// operator is the AND or OR that joins filters. It is empty for a predicate on a field.
+	operator string
+	filters  []filter
 }
 
 type order struct {
@@ -100,19 +105,73 @@ type order struct {
 }
 
 type queryOptions struct {
-	filters []filter
-	orders  []order
-	columns []string
-	limit   *int
-	offset  *int
+	filters   []filter
+	orders    []order
+	columns   []string
+	limit     *int
+	offset    *int
+	forUpdate bool
 }
 
-// Where adds an AND condition. field can be either a struct field name or db column name.
+// condition is the QueryOption that Where, And, and Or return. And and Or recognize the
+// conditions they join by this type.
+type condition struct {
+	filter filter
+	// err is a mistake found while building the condition. Where, And, and Or cannot return an
+	// error, so it is reported when the condition is applied.
+	err error
+}
+
+func (condition condition) applyQuery(options *queryOptions) error {
+	if condition.err != nil {
+		return condition.err
+	}
+	options.filters = append(options.filters, condition.filter)
+	return nil
+}
+
+// Where adds a condition on field, which can be either a struct field name or db column name.
+// The conditions passed to one call are joined with AND; use Or to join them with OR.
 func Where(field string, predicate Predicate) QueryOption {
-	return queryOptionFunc(func(options *queryOptions) error {
-		options.filters = append(options.filters, filter{field: field, predicate: predicate})
-		return nil
-	})
+	return condition{filter: filter{field: field, predicate: predicate}}
+}
+
+// Or matches the records that satisfy at least one of conditions, each of which is a Where, an
+// And, or another Or. An Or without conditions fails with ErrNoConditions, and one given any other
+// option fails with ErrUnsupportedOption.
+func Or(conditions ...QueryOption) QueryOption {
+	return group("Or", "OR", conditions)
+}
+
+// And matches the records that satisfy all of conditions, each of which is a Where, an Or, or
+// another And. The conditions passed to one call are already joined with AND, so And is needed
+// only to group conditions inside Or. It fails the way Or does.
+func And(conditions ...QueryOption) QueryOption {
+	return group("And", "AND", conditions)
+}
+
+// group joins conditions with operator. name is the function that called it, for error messages.
+func group(name, operator string, conditions []QueryOption) QueryOption {
+	filters := make([]filter, 0, len(conditions))
+	for _, option := range conditions {
+		if option == nil {
+			continue
+		}
+		member, ok := option.(condition)
+		if !ok {
+			return condition{err: fmt.Errorf("%w: %s accepts only Where, And, and Or", ErrUnsupportedOption, name)}
+		}
+		if member.err != nil {
+			return member
+		}
+		filters = append(filters, member.filter)
+	}
+	// SQL has no empty group. Reading one as true or false would let a list of conditions that
+	// happens to be empty select every record or none without saying so.
+	if len(filters) == 0 {
+		return condition{err: ErrNoConditions}
+	}
+	return condition{filter: filter{operator: operator, filters: filters}}
 }
 
 // OrderBy adds an ORDER BY clause.
@@ -139,7 +198,7 @@ func Columns(fields ...string) QueryOption {
 	})
 }
 
-// Limit adds a LIMIT clause.
+// Limit adds a LIMIT clause to Find.
 func Limit(limit int) QueryOption {
 	return queryOptionFunc(func(options *queryOptions) error {
 		if limit < 0 {
@@ -150,13 +209,26 @@ func Limit(limit int) QueryOption {
 	})
 }
 
-// Offset adds an OFFSET clause. MySQL requires Limit to be specified as well.
+// Offset adds an OFFSET clause to First or Find. On MySQL, Find requires Limit as well;
+// First always reads one record, so it does not.
 func Offset(offset int) QueryOption {
 	return queryOptionFunc(func(options *queryOptions) error {
 		if offset < 0 {
 			return fmt.Errorf("sqlrud: offset must be greater than or equal to zero")
 		}
 		options.offset = &offset
+		return nil
+	})
+}
+
+// ForUpdate locks the records First or Find reads until the transaction ends, so that other
+// transactions wait to update, delete, or lock them. It requires a transaction, because outside
+// one the lock would end with the statement, and it is supported on PostgreSQL and MySQL.
+// On MySQL the table must use a transactional storage engine such as InnoDB: MyISAM tables do
+// not support transactions, so ForUpdate does not protect them.
+func ForUpdate() QueryOption {
+	return queryOptionFunc(func(options *queryOptions) error {
+		options.forUpdate = true
 		return nil
 	})
 }
@@ -181,16 +253,44 @@ func (options queryOptions) validateFind() error {
 	return nil
 }
 
+// validateFirst rejects options that First would otherwise silently ignore. First reads one
+// record, so it has no use for Limit, and without Where it reads the record the primary key
+// identifies, which leaves OrderBy and Offset nothing to choose from.
+func (options queryOptions) validateFirst() error {
+	if len(options.columns) > 0 {
+		return fmt.Errorf("%w: Columns is only supported by Update", ErrUnsupportedOption)
+	}
+	if options.limit != nil {
+		return fmt.Errorf("%w: Limit is only supported by Find", ErrUnsupportedOption)
+	}
+	if len(options.filters) == 0 && (len(options.orders) > 0 || options.offset != nil) {
+		return fmt.Errorf("%w: First takes OrderBy and Offset only with Where", ErrUnsupportedOption)
+	}
+	return nil
+}
+
+// validateCount rejects every option but conditions. Count returns one number, which ordering,
+// pagination, and locking have nothing to apply to.
+func (options queryOptions) validateCount() error {
+	if len(options.columns) > 0 || len(options.orders) > 0 || options.limit != nil || options.offset != nil || options.forUpdate {
+		return fmt.Errorf("%w: Count accepts only Where, And, and Or", ErrUnsupportedOption)
+	}
+	return nil
+}
+
 // validateMutation rejects options that Update and Delete would otherwise silently ignore.
 func (options queryOptions) validateMutation() error {
 	if len(options.orders) > 0 {
-		return fmt.Errorf("%w: OrderBy is only supported by Find", ErrUnsupportedOption)
+		return fmt.Errorf("%w: OrderBy is only supported by First and Find", ErrUnsupportedOption)
 	}
 	if options.limit != nil {
 		return fmt.Errorf("%w: Limit is only supported by Find", ErrUnsupportedOption)
 	}
 	if options.offset != nil {
-		return fmt.Errorf("%w: Offset is only supported by Find", ErrUnsupportedOption)
+		return fmt.Errorf("%w: Offset is only supported by First and Find", ErrUnsupportedOption)
+	}
+	if options.forUpdate {
+		return fmt.Errorf("%w: ForUpdate is only supported by First and Find", ErrUnsupportedOption)
 	}
 	return nil
 }
@@ -239,6 +339,10 @@ func buildSelect(info *modelInfo, options queryOptions, dialect Dialect) (string
 		query += " OFFSET ?"
 		args = append(args, *options.offset)
 	}
+	// Both PostgreSQL and MySQL take the locking clause after LIMIT and OFFSET.
+	if options.forUpdate {
+		query += " FOR UPDATE"
+	}
 
 	return query, args, nil
 }
@@ -247,15 +351,15 @@ func buildWhere(info *modelInfo, filters []filter, dialect Dialect) (string, []a
 	if len(filters) == 0 {
 		return "", nil, nil
 	}
+	return joinFilters(info, filters, "AND", dialect)
+}
 
+// joinFilters builds each of filters and joins them with operator.
+func joinFilters(info *modelInfo, filters []filter, operator string, dialect Dialect) (string, []any, error) {
 	parts := make([]string, 0, len(filters))
 	args := make([]any, 0, len(filters))
 	for _, filter := range filters {
-		column, err := info.resolveColumn(filter.field)
-		if err != nil {
-			return "", nil, err
-		}
-		clause, values, err := filter.predicate.build(dialect.quote(column))
+		clause, values, err := filter.build(info, dialect)
 		if err != nil {
 			return "", nil, err
 		}
@@ -263,7 +367,24 @@ func buildWhere(info *modelInfo, filters []filter, dialect Dialect) (string, []a
 		args = append(args, values...)
 	}
 
-	return strings.Join(parts, " AND "), args, nil
+	return strings.Join(parts, " "+operator+" "), args, nil
+}
+
+func (filter filter) build(info *modelInfo, dialect Dialect) (string, []any, error) {
+	if filter.operator != "" {
+		clause, args, err := joinFilters(info, filter.filters, filter.operator, dialect)
+		if err != nil {
+			return "", nil, err
+		}
+		// AND binds tighter than OR, so a group keeps its own parentheses wherever it ends up.
+		return "(" + clause + ")", args, nil
+	}
+
+	column, err := info.resolveColumn(filter.field)
+	if err != nil {
+		return "", nil, err
+	}
+	return filter.predicate.build(dialect.quote(column))
 }
 
 func (predicate Predicate) build(column string) (string, []any, error) {

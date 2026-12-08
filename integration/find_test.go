@@ -131,3 +131,72 @@ func TestFindCombinesOptions(t *testing.T) {
 		}
 	})
 }
+
+func TestFindWithOr(t *testing.T) {
+	tests := []struct {
+		name     string
+		options  []sqlrud.QueryOption
+		expected []string
+	}{
+		{"either condition", []sqlrud.QueryOption{sqlrud.Or(sqlrud.Where("Name", sqlrud.Eq("alice")), sqlrud.Where("Age", sqlrud.Eq(40)))}, []string{"alice", "dave"}},
+		// Without the parentheses, AND would bind first, and alice, who is under 30, would match
+		// on her nickname.
+		{"next to another condition", []sqlrud.QueryOption{sqlrud.Where("Age", sqlrud.Gte(30)), sqlrud.Or(sqlrud.Where("Name", sqlrud.Eq("alice")), sqlrud.Where("Nickname", sqlrud.IsNotNull()))}, []string{"carol"}},
+		{"And inside Or", []sqlrud.QueryOption{sqlrud.Or(sqlrud.And(sqlrud.Where("Age", sqlrud.Eq(30)), sqlrud.Where("Email", sqlrud.Like("%@example.org"))), sqlrud.Where("Name", sqlrud.Eq("alice")))}, []string{"alice", "carol"}},
+		{"Or inside Or", []sqlrud.QueryOption{sqlrud.Or(sqlrud.Where("Name", sqlrud.Eq("bob")), sqlrud.Or(sqlrud.Where("Name", sqlrud.Eq("dave")), sqlrud.Where("Age", sqlrud.Eq(20))))}, []string{"alice", "bob", "dave"}},
+		{"no match", []sqlrud.QueryOption{sqlrud.Or(sqlrud.Where("Name", sqlrud.Eq("erin")), sqlrud.Where("Age", sqlrud.Gt(99)))}, nil},
+	}
+
+	eachDatabase(t, func(t *testing.T, db *testDB) {
+		db.createTable(t, usersTable)
+		seedUsers(t, db)
+
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				options := append(slices.Clone(test.options), sqlrud.OrderBy("ID", sqlrud.Asc))
+				if actual := userNames(findUsers(t, db, options...)); !slices.Equal(actual, test.expected) {
+					t.Fatalf("expected %v, got %v", test.expected, actual)
+				}
+			})
+		}
+	})
+}
+
+func TestCount(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *testDB) {
+		db.createTable(t, usersTable)
+
+		countUsers := func(t *testing.T, options ...sqlrud.QueryOption) int64 {
+			t.Helper()
+			count, err := db.client.Count(db.ctx, &user{}, options...)
+			if err != nil {
+				t.Fatalf("Count returned error: %v", err)
+			}
+			return count
+		}
+
+		if count := countUsers(t); count != 0 {
+			t.Fatalf("expected 0 users in an empty table, got %d", count)
+		}
+		seedUsers(t, db)
+
+		tests := []struct {
+			name     string
+			options  []sqlrud.QueryOption
+			expected int64
+		}{
+			{"every record", nil, int64(db.count(t, "users"))},
+			{"Where", []sqlrud.QueryOption{sqlrud.Where("Age", sqlrud.Eq(30))}, 2},
+			// alice is under 30 and has a nickname, and is counted once.
+			{"Or", []sqlrud.QueryOption{sqlrud.Or(sqlrud.Where("Age", sqlrud.Lt(30)), sqlrud.Where("Nickname", sqlrud.IsNotNull()))}, 2},
+			{"no match", []sqlrud.QueryOption{sqlrud.Where("Name", sqlrud.Eq("erin"))}, 0},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				if count := countUsers(t, test.options...); count != test.expected {
+					t.Fatalf("expected %d, got %d", test.expected, count)
+				}
+			})
+		}
+	})
+}

@@ -134,6 +134,45 @@ func TestFirst(t *testing.T) {
 	})
 }
 
+func TestFirstWithWhere(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *testDB) {
+		db.createTable(t, usersTable)
+		users := seedUsers(t, db)
+		alice, bob, carol, dave := users[0], users[1], users[2], users[3]
+
+		tests := []struct {
+			name     string
+			options  []sqlrud.QueryOption
+			expected user
+		}{
+			{"one match", []sqlrud.QueryOption{sqlrud.Where("Email", sqlrud.Eq("bob@example.com"))}, bob},
+			// bob and carol are both 30.
+			{"first in order", []sqlrud.QueryOption{sqlrud.Where("Age", sqlrud.Eq(30)), sqlrud.OrderBy("Name", sqlrud.Desc)}, carol},
+			// MySQL accepts this OFFSET because First always adds a LIMIT.
+			{"offset", []sqlrud.QueryOption{sqlrud.Where("Age", sqlrud.Gte(30)), sqlrud.OrderBy("Name", sqlrud.Asc), sqlrud.Offset(2)}, dave},
+			{"Or", []sqlrud.QueryOption{sqlrud.Or(sqlrud.Where("Name", sqlrud.Eq("dave")), sqlrud.Where("Age", sqlrud.Lt(30))), sqlrud.OrderBy("Age", sqlrud.Asc)}, alice},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				var loaded user
+				if err := db.client.First(db.ctx, &loaded, test.options...); err != nil {
+					t.Fatalf("First returned error: %v", err)
+				}
+				if loaded != test.expected {
+					t.Fatalf("expected %+v, got %+v", test.expected, loaded)
+				}
+			})
+		}
+
+		t.Run("no match", func(t *testing.T) {
+			var loaded user
+			if err := db.client.First(db.ctx, &loaded, sqlrud.Where("Name", sqlrud.Eq("erin"))); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("expected sql.ErrNoRows, got %v", err)
+			}
+		})
+	})
+}
+
 func TestNullableColumns(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, db *testDB) {
 		db.createTable(t, profilesTable)
@@ -332,6 +371,33 @@ func TestDelete(t *testing.T) {
 			t.Fatalf("expected ErrMissingWhere, got %v", err)
 		}
 		assertUsers(t, db, []user{dave})
+	})
+}
+
+func TestUpdateAndDeleteWithOr(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, db *testDB) {
+		db.createTable(t, usersTable)
+		users := seedUsers(t, db)
+
+		aliceOrDave := sqlrud.Or(sqlrud.Where("Name", sqlrud.Eq("alice")), sqlrud.Where("Name", sqlrud.Eq("dave")))
+		affected, err := db.client.Update(db.ctx, &user{Age: 50}, sqlrud.Columns("Age"), aliceOrDave)
+		assertAffected(t, "Update", affected, err, 2)
+		expected := slices.Clone(users)
+		expected[0].Age = 50
+		expected[3].Age = 50
+		assertUsers(t, db, expected)
+
+		// Only dave is 50 without a nickname. Read without the parentheses around the Or, the
+		// condition would delete bob as well.
+		affected, err = db.client.Delete(
+			db.ctx,
+			&user{},
+			sqlrud.Where("Age", sqlrud.Eq(50)),
+			sqlrud.Or(sqlrud.Where("Nickname", sqlrud.IsNull()), sqlrud.Where("Name", sqlrud.Eq("bob"))),
+		)
+		assertAffected(t, "Delete", affected, err, 1)
+		db.assertCount(t, "users", 3)
+		assertUsers(t, db, expected[:3])
 	})
 }
 

@@ -65,6 +65,9 @@ var user User
 user.ID = 1
 err := client.First(ctx, &user)
 
+var found User
+err = client.First(ctx, &found, sqlrud.Where("Email", sqlrud.Eq("y@example.com")))
+
 var users []User
 err = client.Find(
 	ctx,
@@ -73,6 +76,8 @@ err = client.Find(
 	sqlrud.OrderBy("ID", sqlrud.Desc),
 	sqlrud.Limit(20),
 )
+
+total, err := client.Count(ctx, &User{}, sqlrud.Where("Name", sqlrud.Like("Yu%")))
 
 newUser := User{Name: "Yusuke", Email: "y@example.com"}
 err = client.Create(ctx, &newUser)
@@ -86,13 +91,38 @@ err = client.CreateOrUpdate(ctx, &user)
 affected, err = client.Delete(ctx, &user)
 ```
 
-`First` loads a record by primary key. `Find` accepts field names (`Email`) or column names (`email`) in conditions. Supported predicates are `Eq`, `NotEq`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `In`, `NotIn`, `IsNull`, and `IsNotNull`.
+`First` loads a record by primary key. With `Where`, it loads the first record that matches instead, and the primary key must be left zero; `OrderBy` and `Offset` choose which record comes first. `First` returns `sql.ErrNoRows` when no record matches.
+
+`Count` returns the number of records that match `Where`, or of every record without it. Only the type of the model passed to it is used.
+
+Conditions accept field names (`Email`) or column names (`email`). Supported predicates are `Eq`, `NotEq`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `In`, `NotIn`, `IsNull`, and `IsNotNull`.
 
 `Create` writes the generated primary key back to the model when the model is passed as a pointer and its `auto_increment` primary key is zero. PostgreSQL uses `RETURNING`; other databases use the driver's `LastInsertId`, which fills integer keys only.
 
 `Update` and `Delete` return the number of rows affected, so `0` tells you that no row matched.
 
 Exported anonymous structs are treated as embedded model fields. Fields without a `db` tag use the snake_case field name as their column name, such as `CreatedAt` -> `created_at`.
+
+## OR conditions
+
+`Where` conditions are joined with AND. To match records that satisfy any of several conditions, wrap them in `Or`, and inside it, group conditions that must all hold with `And`:
+
+```go
+// Users whose name starts with Yu, and users with an example.com address and an ID above 100.
+err := client.Find(
+	ctx,
+	&users,
+	sqlrud.Or(
+		sqlrud.Where("Name", sqlrud.Like("Yu%")),
+		sqlrud.And(
+			sqlrud.Where("Email", sqlrud.Like("%@example.com")),
+			sqlrud.Where("ID", sqlrud.Gt(100)),
+		),
+	),
+)
+```
+
+`Or` and `And` work wherever `Where` does, in `First`, `Find`, `Count`, `Update`, and `Delete`, and they can be nested. Each group is put in parentheses in the generated SQL, so it combines with the other conditions as written. An `Or` or `And` without conditions fails with `ErrNoConditions` instead of matching every record or none, and one given an option other than `Where`, `And`, or `Or` fails with `ErrUnsupportedOption`.
 
 ## Partial and bulk updates
 
@@ -229,6 +259,25 @@ if err := sqlrud.NewTx(tx).Create(ctx, &user); err != nil {
 return tx.Commit()
 ```
 
+### Locking records
+
+`ForUpdate` locks the records `First` or `Find` reads until the transaction ends, so other transactions wait to update, delete, or lock them. Use it to read a record you are about to change:
+
+```go
+err := client.Transaction(ctx, func(tx *sqlrud.Client) error {
+	stock := Stock{ID: itemID}
+	if err := tx.First(ctx, &stock, sqlrud.ForUpdate()); err != nil {
+		return err
+	}
+
+	stock.Quantity -= ordered
+	_, err := tx.Update(ctx, &stock, sqlrud.Columns("Quantity"))
+	return err
+})
+```
+
+`ForUpdate` needs a transaction, started by `Transaction` or wrapped with `NewTx`, because outside one the lock would end with the statement; without one, `First` and `Find` return `ErrUnsupportedOption`. It is supported on PostgreSQL and MySQL, and other dialects return `ErrUnsupportedDialect`. On MySQL, the table must use a transactional storage engine such as InnoDB, the default. MyISAM tables do not support transactions, so `ForUpdate` does not protect them.
+
 ## Tags
 
 | `db` option | Meaning |
@@ -247,6 +296,7 @@ A `db` tag must name its column: write `db:"nickname,omitempty"`, not `db:",omit
 ## Notes
 
 - `Update` and `Delete` require either a non-zero primary key value or explicit `Where` conditions, not both. Passing `Where` with a non-zero primary key returns `ErrPrimaryKeyWithWhere`.
+- `First` with `Where` returns `ErrPrimaryKeyWithWhere` as well when the destination's primary key is set, so a key left over from an earlier read into the same struct never mixes with the conditions.
 - `Update` with `Where` requires `Columns` and returns `ErrMissingColumns` without it.
 - The row count returned by `Update` and `Delete` is the driver's `RowsAffected`. MySQL counts only the rows whose values changed unless the DSN sets `clientFoundRows=true`, so `0` can also mean the row already held those values.
 - `Transaction` called on the client passed to another `Transaction` joins the outer transaction instead of starting a new one. Its error is returned to the outer function, and the outer function decides whether to commit or roll back.
@@ -254,7 +304,7 @@ A `db` tag must name its column: write `db:"nickname,omitempty"`, not `db:",omit
 - `CreateOrUpdate` uses a database-native atomic upsert for PostgreSQL and MySQL. If the primary key is zero, it performs `Create`.
 - `CreateOrUpdate` requires the database to enforce the relevant primary or unique key constraint. PostgreSQL uses the model primary key as the conflict target; MySQL may update on any primary or unique key conflict.
 - `CreateOrUpdate` returns `ErrUnsupportedDialect` when the dialect is neither PostgreSQL nor MySQL.
-- MySQL requires `Limit` when `Offset` is used.
+- On MySQL, `Find` requires `Limit` when `Offset` is used. `First` always reads one record, so `Offset` works there without it.
 - SQL identifiers come from struct metadata and are validated before query execution. For PostgreSQL and MySQL they are also quoted, so reserved words such as `order` work as table and column names. Quoted PostgreSQL identifiers are case-sensitive, so write table and column names exactly as the database stores them.
 
 ## Development
